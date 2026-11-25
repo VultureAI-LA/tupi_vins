@@ -106,6 +106,7 @@ struct Options {
   int gyro_fps = 400, accel_fps = 200;
   zstudio::ImuMethod imu_method = zstudio::ImuMethod::Interpolate;
   bool ir = false, color = true, imu = true, emitter = false, list = false, rectify = true;
+  bool right_ir = true;  // with ir: also the right IR (--left-ir streams the left one alone)
   bool auto_exposure = false, fixed_exposure = false;
   double exposure_ms = 10.0, max_exposure_ms = 20.0;
   int gain = -1;  // --gain: fixed RGB gain; -1 = brightness control (or the camera's gain)
@@ -114,7 +115,8 @@ struct Options {
   // The settings a CONFIG request may change.
   bool same_streaming(const Options &o) const {
     return width == o.width && height == o.height && fps == o.fps && gyro_fps == o.gyro_fps &&
-           accel_fps == o.accel_fps && imu_method == o.imu_method && ir == o.ir && color == o.color &&
+           accel_fps == o.accel_fps && imu_method == o.imu_method && ir == o.ir && right_ir == o.right_ir &&
+           color == o.color &&
            imu == o.imu && emitter == o.emitter && rectify == o.rectify && auto_exposure == o.auto_exposure &&
            fixed_exposure == o.fixed_exposure && exposure_ms == o.exposure_ms &&
            max_exposure_ms == o.max_exposure_ms && gain == o.gain;
@@ -133,6 +135,7 @@ void usage(const char *argv0) {
       "                    at the gyro rate (default); copy: every gyro and accelerometer\n"
       "                    sample with the other's latest value (realsense-ros \"copy\")\n"
       "  --ir              also stream the left/right IR pair (off by default)\n"
+      "  --left-ir         also stream the left IR alone (a USB 2 link offers no right IR)\n"
       "  --no-color        do not stream RGB\n"
       "  --no-imu          stream cameras only (the IMU is required otherwise)\n"
       "  --no-rectify-color  publish raw RGB with its distortion model\n"
@@ -195,8 +198,13 @@ bool parse(const std::vector<std::string> &args, Options &o, bool runtime, std::
         error = std::string("--imu-method is interpolate or copy, not ") + value;
         return false;
       }
-    } else if (a == "--ir") o.ir = true;
-    else if (a == "--no-color") o.color = false;
+    } else if (a == "--ir") {
+      o.ir = true;
+      o.right_ir = true;
+    } else if (a == "--left-ir") {
+      o.ir = true;
+      o.right_ir = false;
+    } else if (a == "--no-color") o.color = false;
     else if (a == "--no-imu") o.imu = false;
     else if (a == "--no-rectify-color") o.rectify = false;
     else if (a == "--emitter") o.emitter = true;
@@ -673,12 +681,18 @@ public:
   const std::vector<std::vector<uint8_t>> &calibration() const { return calibration_; }
 
   std::string report(double seconds) {
-    char text[512];
+    char text[512], ir[96] = "";
+    if (opt_.ir) {
+      // The IR exposure is fixed (no brightness control): a dark image costs features, so show it.
+      const double level = ir_level_.load();
+      std::snprintf(ir, sizeof(ir), "  IR %s, %.1f ms, level %.0f/255%s",
+                    centered_ir_ ? "stamps exposure-centered" : "stamps frame time", ir_exposure_s_ * 1e3, level,
+                    level > 0.0 && level < 50.0 ? " (dark: raise --exposure-ms or add light)" : "");
+    }
     std::snprintf(text, sizeof(text), "camera %.1f fps  IMU %.0f Hz  dropped images %llu  dropped IMU %llu%s%s",
                   frames_.exchange(0) / seconds / std::max<size_t>(1, video_streams_),
                   imu_samples_.exchange(0) / seconds, (unsigned long long)outbox_.take_dropped(),
-                  (unsigned long long)imu_.take_dropped(),
-                  opt_.ir ? (centered_ir_ ? "  IR stamps exposure-centered" : "  IR stamps frame time") : "",
+                  (unsigned long long)imu_.take_dropped(), ir,
                   brightness_ ? brightness_->report(!runtime_brightness_).c_str() : "");
     return text;
   }
@@ -822,7 +836,8 @@ private:
     std::vector<Wanted> wanted;
     if (opt.ir) {
       wanted.push_back({RS2_STREAM_INFRARED, 1, RS2_FORMAT_Y8, opt.width, opt.height, opt.fps, "left IR"});
-      wanted.push_back({RS2_STREAM_INFRARED, 2, RS2_FORMAT_Y8, opt.width, opt.height, opt.fps, "right IR"});
+      if (opt.right_ir)
+        wanted.push_back({RS2_STREAM_INFRARED, 2, RS2_FORMAT_Y8, opt.width, opt.height, opt.fps, "right IR"});
     }
     if (opt.color) wanted.push_back({RS2_STREAM_COLOR, 0, RS2_FORMAT_RGB8, opt.width, opt.height, opt.fps, "RGB"});
     if (opt.imu) {
@@ -1022,6 +1037,8 @@ private:
     size_t stride = static_cast<size_t>(f.get_stride_in_bytes());
     if (stream == RGB && brightness_)
       brightness_->frame(src, static_cast<int>(w), static_cast<int>(h), stride, static_cast<int>(c));
+    if (stream == LEFT_IR && ir_frames_++ % 3 == 0)  // the IR brightness the report shows
+      ir_level_ = zstudio::mean_level(src, static_cast<int>(w), static_cast<int>(h), stride, static_cast<int>(c));
     if (stream == RGB && rectifier_ && rectifier_->matches(w, h)) {
       rectifier_->apply(src, stride, static_cast<int>(c), pixels.data());
     } else {
@@ -1069,6 +1086,8 @@ private:
   ImuCombiner imu_{outbox_};
   std::unique_ptr<zstudio::Rectifier> rectifier_;
   std::atomic<uint32_t> frame_sets_{0};
+  std::atomic<uint64_t> ir_frames_{0};
+  std::atomic<double> ir_level_{0.0};
   std::unique_ptr<RgbBrightness> brightness_;
   std::vector<std::vector<uint8_t>> calibration_;
   std::string hello_;

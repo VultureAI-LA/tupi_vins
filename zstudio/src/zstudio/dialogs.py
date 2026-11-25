@@ -162,18 +162,29 @@ class SourceDialog(QDialog):
         cameras = section("Cameras", "Rectified to an ideal pinhole camera before tracking.")
         self.d455_rgb = QCheckBox("RGB · 640×480 at 30 Hz, global shutter")
         self.d455_rgb.setChecked("d455://color" in topics)
-        self.d455_ir = QCheckBox("Infrared pair · left and right, rectified by the camera")
-        self.d455_ir.setChecked(bool(topics & {"d455://infra1", "d455://infra2"}))
-        if device and not device.get("offers", {}).get("infrared", True):
-            self.d455_ir.setEnabled(False)
-            self.d455_ir.setToolTip("This camera reports no infrared streams.")
-        for check in (self.d455_rgb, self.d455_ir):
-            cameras.box.addWidget(check)
-        note = label(
-            "The infrared dot projector stays off: its static dots would confuse tracking.", 8.5, MUTED
+        cameras.box.addWidget(self.d455_rgb)
+        self.d455_ir = OptionCards(
+            (
+                ("Off", "off", "No infrared camera."),
+                ("Left", "left", "The left camera alone: global shutter, on any USB link."),
+                ("Left and right", "pair", "The pair. Needs a USB 3 link: over USB 2 the D455 offers no right camera."),
+            )
         )
-        note.setWordWrap(True)
-        cameras.box.addWidget(note)
+        self.d455_ir.set_value(
+            "pair" if "d455://infra2" in topics else "left" if "d455://infra1" in topics else "off"
+        )
+        infrared_hint = "Rectified by the camera. The dot projector stays off: its static dots would confuse tracking."
+        usb = str(device.get("usb", ""))
+        if device and not device.get("offers", {}).get("infrared", True):
+            for value in ("left", "pair"):
+                self.d455_ir.set_enabled_value(value, False)
+            self.d455_ir.set_value("off")
+            infrared_hint = "This camera reports no infrared streams."
+        elif usb.startswith("2"):
+            self.d455_ir.set_description(
+                "pair", f"Needs a USB 3 link: the camera is on USB {usb}, which offers no right camera."
+            )
+        cameras.box.addWidget(field("Infrared", self.d455_ir, infrared_hint))
         box.addWidget(cameras)
 
         imu = section("IMU", "How the D455's gyroscope and accelerometer become one IMU stream.")
@@ -328,8 +339,11 @@ class SourceDialog(QDialog):
         chosen = []
         if self.d455_rgb.isChecked():
             chosen.append("d455://color")
-        if self.d455_ir.isChecked():
-            chosen += ["d455://infra1", "d455://infra2"]
+        infrared = self.d455_ir.value()
+        if infrared in ("left", "pair"):
+            chosen.append("d455://infra1")
+        if infrared == "pair":
+            chosen.append("d455://infra2")
         if not chosen:
             raise ValueError("Choose at least one camera.")
         saved = self.saved
@@ -728,6 +742,7 @@ class PresetDialog(QDialog):
                 topics=self.context.get("topics") or (),
                 imu_topic=self.context.get("imu") if str(self.context.get("imu") or "").startswith("/") else None,
                 source=self.context.get("source", ""),
+                cameras=self.context.get("cameras") or (),
             )
         except Exception as error:
             QMessageBox.warning(self, "Create VIO preset", str(error))

@@ -97,15 +97,15 @@ def stream_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0=1.
 IR_BASELINE = 0.095  # the D455's stereo baseline [m]: right IR = left IR moved 95 mm along +x
 
 
-def stereo_ir_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0=1.7e9):
-    """Wire messages for a synthetic left + right IR + IMU session, as the bridge sends it:
-    both cameras' frames of one instant share a stamp and a frame set."""
+def ir_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0=1.7e9, streams=(0, 1)):
+    """Wire messages for a synthetic IR + IMU session (left and right by default, or the left
+    alone), as the bridge sends it: the frames of one instant share a stamp and a frame set."""
     hello = {"name": "Intel RealSense D455", "serial": "000", "firmware": "5.16.0.1", "imu": True,
              "imu_hz": imu_hz, "gyro_hz": imu_hz, "accel_hz": 200, "rgb_rectified": False}
     out = [message(d455.HELLO, 0, 0, 0.0, json.dumps(hello).encode())]
     scale = width / 640
     k = (K[0] * scale, K[1] * scale, K[2] * scale, K[3] * scale)
-    for stream in (0, 1):
+    for stream in streams:
         out.append(message(d455.INFO, stream, 0, 0.0, struct.pack("<4I", width, height, 0, 0) + struct.pack("<9d", *k, 0, 0, 0, 0, 0)))
         t = EXTRINSIC_T - np.array([IR_BASELINE * stream, 0.0, 0.0])
         out.append(message(d455.EXTRINSICS, stream, 0, 0.0, struct.pack("<12d", *EXTRINSIC_R.ravel(), *t)))
@@ -115,7 +115,7 @@ def stereo_ir_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0
         if kind == "imu":
             out.append(message(d455.IMU, 0, 0, t, struct.pack("<6d", 0.01, -0.02, 0.005, 0.1, -9.78, 0.2)))
             continue
-        for stream in (0, 1):
+        for stream in streams:
             disparity = 12 * stream  # the right camera sees the texture shifted
             pixels = texture(width, height, (t - t0) * 20 + disparity)[..., 0].copy()
             out.append(message(d455.IMAGE, stream, d455.FLAG_EXPOSURE_CENTER, t,
@@ -508,12 +508,13 @@ class LiveVio(unittest.TestCase):
         self.assertLessEqual(dropped, 0.1 * pushed, finished[0])
 
 
-class LiveStereoIr(unittest.TestCase):
-    """VIO and calibration on the D455's left + right IR pair, through the real protocol."""
+class _InfraredSession:
+    """A synthetic live IR session through the real protocol; ``on_ready(log)`` runs once the
+    live log is ready, and its result is returned with the log."""
 
-    def _ready_log(self, seconds, on_ready):
-        bridge = FakeBridge(stereo_ir_records(seconds=seconds), realtime=on_ready is not None)
-        log = d455.LiveLog([(0, "Left IR"), (1, "Right IR")], imu=True)
+    def _ready_log(self, seconds, on_ready, streams=(0, 1)):
+        bridge = FakeBridge(ir_records(seconds=seconds, streams=streams), realtime=on_ready is not None)
+        log = d455.LiveLog([(s, ("Left IR", "Right IR")[s]) for s in streams], imu=True)
         connection = d455.BridgeConnection(bridge.port)
         result = None
         try:
@@ -524,6 +525,10 @@ class LiveStereoIr(unittest.TestCase):
         finally:
             connection.close()
         return log, result
+
+
+class LiveInfraredPair(_InfraredSession, unittest.TestCase):
+    """VIO and calibration on the D455's left + right IR pair (a USB 3 link)."""
 
     def test_the_ir_pair_becomes_ready_and_configures_stereo(self):
         from zstudio.vioconfig import generate, list_templates
@@ -614,6 +619,82 @@ class LiveStereoIr(unittest.TestCase):
         self.assertEqual(run.error, "", run.error)
         live = json.loads((tmp / "live.json").read_text())
         self.assertEqual(len(live["session"]["source"].get("cameras", [None, None])), 2, live["session"]["source"])
+
+
+class LiveLeftInfrared(_InfraredSession, unittest.TestCase):
+    """The left IR alone: a mono global-shutter camera (all a USB 2 link offers)."""
+
+    def test_openvins_runs_on_the_left_ir_alone(self):
+        from zstudio.params import ParamFile
+        from zstudio.stream import VioRun, find_replay_binary
+        from zstudio.vioconfig import generate, list_templates
+
+        binary = find_replay_binary()
+        if not binary:
+            self.skipTest("ov_msckf_replay is not built")
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        configs = []
+
+        def start(log):
+            config, _ = generate(log, log.cameras, log.imus[0], tmp / "config", template="d455")
+            configs.append(config)
+            return VioRun().start_live(config, log, log.cameras, log.imus[0], binary=binary)
+
+        _, run = self._ready_log(8.0, start, streams=(0,))
+        self.assertIsNotNone(run, "the left IR never became ready")
+        est = ParamFile.load(configs[0])
+        self.assertEqual(est.value("max_cameras"), 1)
+        chain = ParamFile.load(Path(configs[0]).parent / "kalibr_imucam_chain.yaml")
+        T = np.array(chain.value("cam0.T_imu_cam"), float)  # p_I = T p_C: the inverse of the bridge's IMU -> camera
+        np.testing.assert_allclose(T[:3, :3], EXTRINSIC_R.T, atol=1e-9)
+        np.testing.assert_allclose(T[:3, 3], -EXTRINSIC_R.T @ EXTRINSIC_T, atol=1e-9)
+        deadline = time.monotonic() + 5
+        while run.running and time.monotonic() < deadline and len(run.frame_times[0]) < 100:
+            time.sleep(0.05)
+        run.stop()
+        run.wait(5)
+        self.assertEqual(run.error, "", run.error)
+        texts = [r.text for r in run.poll() if type(r).__name__ == "VioMessage"]
+        self.assertTrue(any(t.startswith("cameras: 1") for t in texts), texts[:6])
+        finished = next((t for t in texts if t.startswith("finished:")), "")
+        import re
+
+        match = re.search(r"(\d+) frames pushed, (\d+) updates, (\d+) dropped by the ingest", finished)
+        self.assertIsNotNone(match, texts[-6:])
+        pushed, updates, dropped = map(int, match.groups())
+        self.assertGreater(pushed, 100, finished)
+        self.assertGreater(updates, 0.9 * pushed, finished)
+        self.assertLessEqual(dropped, 0.1 * pushed, finished)
+
+    def test_live_calibration_takes_the_left_ir_alone(self):
+        from zstudio.engine import find_executable, live_calibration_command
+        from zstudio.stream import LiveCalibration
+
+        engine = find_executable("ov_zcalibrate")
+        if not engine:
+            self.skipTest("ov_zcalibrate is not built")
+        if "--stream" not in subprocess.run([engine], capture_output=True, text=True).stdout:
+            self.skipTest("this ov_zcalibrate has no --stream mode")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        def start(log):
+            program, args = live_calibration_command(
+                engine, tmp / "live.bin", tmp / "live.yaml", tmp / "live.json", noise=d455.IMU_NOISE, stop_when_ready=False
+            )
+            return LiveCalibration().start([program] + args, log, log.cameras)
+
+        _, run = self._ready_log(8.0, start, streams=(0,))
+        self.assertIsNotNone(run, "the left IR never became ready")
+        run.finish()
+        code = run.wait(120)
+        output = "".join(run.poll_lines())
+        self.assertTrue([s for s in map(LiveCalibration.parse_status, output.splitlines()) if s], output[-2000:])
+        self.assertEqual(code, 2, output[-2000:])  # synthetic data never reaches collection
+        self.assertEqual(run.error, "", run.error)
 
 
 class LiveCalibrationTest(unittest.TestCase):
@@ -751,7 +832,7 @@ class DialogTest(unittest.TestCase):
         dialog = SourceDialog(saved)
         self.addCleanup(dispose, dialog)
         self.assertFalse(dialog.d455_rgb.isChecked())
-        self.assertTrue(dialog.d455_ir.isChecked())
+        self.assertEqual(dialog.d455_ir.value(), "pair")
         settings = dialog.settings()
         self.assertEqual([c["image_topic"] for c in settings.camera_sources()], ["d455://infra1", "d455://infra2"])
         self.assertEqual(
@@ -792,6 +873,28 @@ class DialogTest(unittest.TestCase):
         dialog.d455_rgb.setChecked(False)
         with self.assertRaises(ValueError):
             dialog.settings()  # no camera chosen
+
+    def test_the_left_infrared_camera_alone(self):
+        """Over USB 2 the D455 has no right IR: the left one streams alone (--left-ir)."""
+        from zstudio.dialogs import SourceDialog
+        from zstudio.sources import D455_DIRECT, SourceSettings
+
+        qt_app()
+        dialog = SourceDialog(SourceSettings(transport=D455_DIRECT), device={"name": "Intel RealSense D455", "usb": "2.1"})
+        self.addCleanup(dispose, dialog)
+        self.assertIn("USB 2.1", dialog.d455_ir.cards[2].description.text(), "the pair names the link")
+        dialog.d455_rgb.setChecked(False)
+        dialog.d455_ir.set_value("left", emit=True)
+        settings = dialog.settings()
+        self.assertEqual([c["image_topic"] for c in settings.camera_sources()], ["d455://infra1"])
+        self.assertEqual(settings.camera_name, "Left IR")
+        args = settings.d455_bridge_args()
+        self.assertIn("--left-ir", args)
+        self.assertNotIn("--ir", args)
+        self.assertIn("--no-color", args)
+        again = SourceDialog(settings)  # the choice comes back
+        self.addCleanup(dispose, again)
+        self.assertEqual(again.d455_ir.value(), "left")
 
 
 class ConfigBridge:

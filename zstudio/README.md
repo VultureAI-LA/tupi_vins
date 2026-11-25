@@ -221,7 +221,7 @@ zstudio --connect ~/.local/share/zstudio/config/d455_direct.json
 ```
 
 The bridge is started once and keeps running. *Connect sensors → RealSense
-D455* chooses the cameras (RGB, the IR pair), the IMU rates and sampling, and
+D455* chooses the cameras (RGB; infrared off, the left camera, or the pair), the IMU rates and sampling, and
 the brightness mode; zstudio sends them to the bridge each time it connects
 (a `CONFIG` record), the bridge restarts streaming with them and answers with
 what it applied. Settings it cannot apply are reported and the previous ones
@@ -263,7 +263,12 @@ kept. The bridge's command-line options set the values it starts with.
   exactly as `ov_zcalib_realsense_bridge` does
   (`initUndistortRectifyMap(K, D, I, K)`; checked against OpenCV in
   `tests/test_d455_direct.py`), so both paths hand zcalib and OpenVINS the
-  same virtual pinhole camera. `--ir` adds the D4-rectified IR pair.
+  same virtual pinhole camera. `--ir` adds the D4-rectified IR pair, `--left-ir`
+  the left IR camera alone. The pair needs a USB 3 link: over USB 2 the D455
+  offers no right IR. The bridge prints its link at start (and warns on USB 2),
+  zstudio names any requested camera it could not stream, and the bridge's
+  10 s report shows the IR brightness level (its exposure is fixed, the dot
+  projector off).
 * **Live VIO.** Once the bridge has delivered intrinsics, factory IMU
   extrinsics and 3 s of IMU, the VIO page offers *Run VIO live*: the stream is
   fed to `ov_msckf_replay` as it arrives, with the `d455` preset (the fork's

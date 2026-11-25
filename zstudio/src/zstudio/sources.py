@@ -64,8 +64,10 @@ class SourceSettings:
             "--accel-fps", str(int(self.d455_accel_hz)),
             "--imu-method", self.d455_imu_method,
         ]
-        if topics & {"d455://infra1", "d455://infra2"}:
-            args.append("--ir")
+        if "d455://infra2" in topics:
+            args.append("--ir")  # the pair
+        elif "d455://infra1" in topics:
+            args.append("--left-ir")
         if "d455://color" not in topics:
             args.append("--no-color")
         if self.d455_exposure == "camera":
