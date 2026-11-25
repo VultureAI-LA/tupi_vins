@@ -68,6 +68,11 @@ struct InertialInitializerOptions {
   /// Variance threshold on our acceleration to be classified as moving
   double init_imu_thresh = 1.0;
 
+  /// Static initialization: largest angular-rate standard deviation [rad/s] of the window the biases
+  /// are taken from (<= 0: not checked). The gyro bias is that window's mean rate, and a hand-held
+  /// camera turning slowly passes the accelerometer test, baking its rotation into the bias.
+  double init_static_max_gyro_std = -1.0;
+
   /// Max disparity we will consider the unit to be stationary
   double init_max_disparity = 1.0;
 
@@ -206,6 +211,7 @@ struct InertialInitializerOptions {
     if (parser != nullptr) {
       parser->parse_config("init_window_time", init_window_time);
       parser->parse_config("init_imu_thresh", init_imu_thresh);
+      parser->parse_config("init_static_max_gyro_std", init_static_max_gyro_std, false);
       parser->parse_config("init_max_disparity", init_max_disparity);
       parser->parse_config("init_max_features", init_max_features);
       parser->parse_config("init_dyn_use", init_dyn_use);
@@ -248,6 +254,7 @@ struct InertialInitializerOptions {
     }
     PRINT_DEBUG("  - init_window_time: %.2f\n", init_window_time);
     PRINT_DEBUG("  - init_imu_thresh: %.2f\n", init_imu_thresh);
+    PRINT_DEBUG("  - init_static_max_gyro_std: %.3f\n", init_static_max_gyro_std);
     PRINT_DEBUG("  - init_max_disparity: %.2f\n", init_max_disparity);
     PRINT_DEBUG("  - init_max_features: %d\n", init_max_features);
     if (init_max_features < 15) {

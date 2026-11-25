@@ -167,6 +167,21 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
     return false;
   }
 
+  // The gyro bias is the still window's mean rate: that window must be still for the gyroscope too.
+  // A hand-held camera passes the accelerometer test while turning slowly, and its rotation would
+  // become the bias (on a D455, 0.04 rad/s against a true 0.003, turning the estimate at 2 deg/s).
+  if (params.init_static_max_gyro_std > 0.0) {
+    double w_var = 0.0;
+    for (const ImuData &data : window_2to1)
+      w_var += (data.wm - w_avg_2to1).squaredNorm();
+    const double w_std = std::sqrt(w_var / ((int)window_2to1.size() - 1));
+    if (!(w_std <= params.init_static_max_gyro_std)) {
+      PRINT_INFO(YELLOW "[init-s]: not still: angular rate varies by %.3f rad/s > %.3f; hold the IMU still\n" RESET, w_std,
+                 params.init_static_max_gyro_std);
+      return false;
+    }
+  }
+
   // Check gravity in the corrected IMU frame. The legacy mounting reference is
   // raw -Z; transport it with A too so a pure body-gauge rotation cannot change
   // this acceptance decision. The angle and stationarity thresholds are unchanged.

@@ -70,6 +70,11 @@ zupt_prop_window: 0.1
 
 init_window_time: 2.0
 init_imu_thresh: 1.0
+# D455 (stability): the still start must be still for the gyroscope too. A hand-held start
+# passes the accelerometer test while turning (0.07 rad/s), and the static initializer took
+# that rotation as the gyro bias (0.04 rad/s against a true 0.003), turning the estimate at
+# 2 deg/s until it diverged. Resting on a surface, the D455's rate varies by ~0.003 rad/s.
+init_static_max_gyro_std: 0.02
 init_max_disparity: 20.0
 init_max_features: 50
 

@@ -4,6 +4,7 @@
  * Stationary raw-sensor fixtures check the physical initialization equations,
  * independent of the initializer's implementation and triangular IMU model.
  */
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -68,8 +69,33 @@ void stationary(const Result &r, const Eigen::Matrix3d &A, const Eigen::Matrix3d
 }
 } // namespace
 
+// The gyro bias is the still window's mean rate, so with init_static_max_gyro_std a window that
+// turns (a hand-held camera passes the accelerometer test) is refused, and a resting one accepted.
+void gyro_stillness() {
+  const Eigen::Vector3d am(0.0, 0.0, -9.81), bias(0.003, -0.002, 0.001);  // raw -Z, as the gravity gate expects
+  auto samples = [&](double wobble) {
+    auto out = std::make_shared<std::vector<ov_core::ImuData>>();
+    for (int k = 0; k <= 400; ++k) {
+      ov_core::ImuData x; x.timestamp = 10.0 + k / 200.0; x.am = am;
+      x.wm = bias + wobble * Eigen::Vector3d(std::sin(0.7 * k), std::cos(1.1 * k), std::sin(1.9 * k));
+      out->push_back(x);
+    }
+    return out;
+  };
+  ov_init::InertialInitializerOptions options;
+  options.init_static_max_gyro_std = 0.02;
+  const auto resting = run(options, samples(0.002));  // IMU noise only
+  check(resting.ok, "a resting IMU initializes with the gyro check");
+  if (resting.ok)
+    check((resting.imu->bias_g() - bias).norm() < 2e-3, "a resting window's mean rate is the gyro bias");
+  check(!run(options, samples(0.04)).ok, "a turning hand-held window is refused");
+  options.init_static_max_gyro_std = -1.0;
+  check(run(options, samples(0.04)).ok, "without the check, the accelerometer test alone decides (as before)");
+}
+
 int main() {
   ov_core::Printer::setPrintLevel("ERROR");
+  gyro_stillness();
   const Eigen::Vector3d am(-0.125, 0.0625, -10.0), wm(0.03125, -0.015625, 0.0078125);
   const auto data = readings(am, wm);
   ov_init::InertialInitializerOptions identity;
