@@ -44,6 +44,7 @@ import queue
 import socket
 import struct
 import threading
+import time
 
 import numpy as np
 
@@ -71,6 +72,7 @@ _SENSORS = {0: "ov9282", 1: "ov9282", 2: "ov9782"}  # all global shutter
 IMU_FRAME = "camera_imu_optical_frame"
 BAG_NAMESPACE = "/camera/camera"
 LIVE_FRAMES = 90  # decoded frames kept per camera for display (3 s at 30 fps)
+COMMIT_EVERY_S = 2.0  # a recording is committed this often: a crash loses at most this much
 # Calibration-weighting IMU noise (w, wb, a, ab), the same densities as the d455
 # OpenVINS preset: upstream rs_d455 values inflated x5 (white) and x10 (walk).
 IMU_NOISE = (1.0272083e-3, 1.110622e-4, 1.03824537e-2, 4.1327852e-3)
@@ -628,19 +630,31 @@ class BagRecorder:
         self._tf = self._connection("/tf_static", "tf2_msgs/msg/TFMessage")
         self._tf_written = False
 
+    def _commit(self):
+        """Commit what is written so far. rosbags' SQLite writer otherwise keeps the whole
+        recording in one transaction until close: a crash or a forced quit lost all of it."""
+        conn = getattr(getattr(self.writer, "storage", None), "conn", None)
+        if conn is not None:
+            conn.commit()
+
     def _run(self):
         self.writer = None
         try:
             self._open()
             self._opened.set()
+            committed = time.monotonic()
             while True:
                 try:
                     record = self.queue.get(timeout=0.1)
                 except queue.Empty:
+                    record = None
                     if self._stop.is_set():
                         break
-                    continue
-                self._record(record)
+                if record is not None:
+                    self._record(record)
+                if time.monotonic() - committed >= COMMIT_EVERY_S:
+                    self._commit()
+                    committed = time.monotonic()
         except Exception as error:
             self.failure = f"{type(error).__name__}: {error}"
         finally:

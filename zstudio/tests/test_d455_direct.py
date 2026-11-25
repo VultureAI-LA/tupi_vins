@@ -431,6 +431,31 @@ class Recording(unittest.TestCase):
         connection.close()
         return recorder.close()
 
+    def test_a_recording_is_committed_while_it_runs(self):
+        """A crash or forced quit must not lose a recording: the writer commits as it goes
+        (rosbags' SQLite writer otherwise holds everything in one transaction until close)."""
+        import sqlite3
+
+        records = stream_records(seconds=10.0)  # 3 s to become ready, then time to commit
+        log = d455.LiveLog([(2, "RGB")], imu=True)
+        bridge = FakeBridge(records, realtime=True)
+        connection = d455.BridgeConnection(bridge.port)
+        recorder, started = None, None
+        committed = 0
+        for record in connection.records():
+            log.append(record)
+            if recorder is None and log.ready:
+                recorder, started = d455.BagRecorder(self.tmp / "d455_bag", log), time.monotonic()
+            if started is not None and time.monotonic() - started > d455.COMMIT_EVERY_S + 1.0 and not committed:
+                # another reader sees committed rows only; the recording is still open
+                db = sqlite3.connect(f"file:{self.tmp / 'd455_bag' / 'd455_bag.db3'}?mode=ro", uri=True)
+                committed = db.execute("select count(*) from messages").fetchone()[0]
+                db.close()
+        connection.close()
+        self.assertIsNotNone(recorder, "the live log never became ready")
+        recorder.close()
+        self.assertGreater(committed, 100, "nothing was committed while recording")
+
     def test_bag_round_trips_through_open_log(self):
         from zstudio.logs import open_log
         from zstudio.logsession import camera_extrinsics
