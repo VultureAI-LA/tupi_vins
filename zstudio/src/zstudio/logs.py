@@ -168,6 +168,15 @@ class CameraStream:
         raw = self._raw or {}
         return raw.get("width", self.width), raw.get("height", self.height)
 
+    def set_recorded(self, width, height, intrinsics):
+        """The stream's own size and intrinsics, before any studio rotation.
+
+        For sources that learn them after the stream exists (a live camera's
+        calibration arrives over the wire); the current rotation is applied on top.
+        """
+        self._raw = {"width": width, "height": height, "intrinsics": intrinsics}
+        self.set_rotation(self.rotation)
+
     def set_rotation(self, degrees):
         """Rotate frames clockwise (0/90/180/270) like VOXL's en_rotate.
 

@@ -27,8 +27,8 @@ EXTRINSIC_T = np.array([-0.0302, 0.0074, 0.016])
 K = (386.5, 385.9, 321.7, 243.2)
 
 
-def message(kind, stream, flags, stamp, payload):
-    return d455.HEADER.pack(d455.MAGIC, kind, stream, flags, len(payload), 0, stamp) + payload
+def message(kind, stream, flags, stamp, payload, frame_set=0):
+    return d455.HEADER.pack(d455.MAGIC, kind, stream, flags, len(payload), frame_set, stamp) + payload
 
 
 def texture(width, height, shift):
@@ -91,6 +91,35 @@ def stream_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0=1.
                     struct.pack("<4I", width, height, 3, 0) + pixels.tobytes(),
                 )
             )
+    return out
+
+
+IR_BASELINE = 0.095  # the D455's stereo baseline [m]: right IR = left IR moved 95 mm along +x
+
+
+def stereo_ir_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0=1.7e9):
+    """Wire messages for a synthetic left + right IR + IMU session, as the bridge sends it:
+    both cameras' frames of one instant share a stamp and a frame set."""
+    hello = {"name": "Intel RealSense D455", "serial": "000", "firmware": "5.16.0.1", "imu": True,
+             "imu_hz": imu_hz, "gyro_hz": imu_hz, "accel_hz": 200, "rgb_rectified": False}
+    out = [message(d455.HELLO, 0, 0, 0.0, json.dumps(hello).encode())]
+    scale = width / 640
+    k = (K[0] * scale, K[1] * scale, K[2] * scale, K[3] * scale)
+    for stream in (0, 1):
+        out.append(message(d455.INFO, stream, 0, 0.0, struct.pack("<4I", width, height, 0, 0) + struct.pack("<9d", *k, 0, 0, 0, 0, 0)))
+        t = EXTRINSIC_T - np.array([IR_BASELINE * stream, 0.0, 0.0])
+        out.append(message(d455.EXTRINSICS, stream, 0, 0.0, struct.pack("<12d", *EXTRINSIC_R.ravel(), *t)))
+    events = [(t0 + i / imu_hz, "imu", 0) for i in range(int(seconds * imu_hz))]
+    events += [(t0 + 0.004 + i / fps, "frame", i + 1) for i in range(int(seconds * fps))]
+    for t, kind, n in sorted(events):
+        if kind == "imu":
+            out.append(message(d455.IMU, 0, 0, t, struct.pack("<6d", 0.01, -0.02, 0.005, 0.1, -9.78, 0.2)))
+            continue
+        for stream in (0, 1):
+            disparity = 12 * stream  # the right camera sees the texture shifted
+            pixels = texture(width, height, (t - t0) * 20 + disparity)[..., 0].copy()
+            out.append(message(d455.IMAGE, stream, d455.FLAG_EXPOSURE_CENTER, t,
+                               struct.pack("<4I", width, height, 1, 10000) + pixels.tobytes(), frame_set=n))
     return out
 
 
@@ -477,6 +506,114 @@ class LiveVio(unittest.TestCase):
         pushed, updates, dropped = map(int, match.groups())
         self.assertGreater(updates, 0.9 * pushed, finished[0])
         self.assertLessEqual(dropped, 0.1 * pushed, finished[0])
+
+
+class LiveStereoIr(unittest.TestCase):
+    """VIO and calibration on the D455's left + right IR pair, through the real protocol."""
+
+    def _ready_log(self, seconds, on_ready):
+        bridge = FakeBridge(stereo_ir_records(seconds=seconds), realtime=on_ready is not None)
+        log = d455.LiveLog([(0, "Left IR"), (1, "Right IR")], imu=True)
+        connection = d455.BridgeConnection(bridge.port)
+        result = None
+        try:
+            for record in connection.records():
+                log.append(record)
+                if on_ready is not None and result is None and log.ready:
+                    result = on_ready(log)
+        finally:
+            connection.close()
+        return log, result
+
+    def test_the_ir_pair_becomes_ready_and_configures_stereo(self):
+        from zstudio.vioconfig import generate, list_templates
+
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        log, _ = self._ready_log(4.0, None)
+        self.assertTrue(log.ready, "both IR cameras have intrinsics, extrinsics and frames")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        config, notes = generate(log, log.cameras, log.imus[0], tmp / "config", template="d455")
+        from zstudio.params import ParamFile
+
+        est = ParamFile.load(config)
+        self.assertEqual(est.value("max_cameras"), 2, notes)
+        self.assertIs(est.value("use_stereo"), True, notes)
+        chain = ParamFile.load(Path(config).parent / "kalibr_imucam_chain.yaml")
+        T0 = np.array(chain.value("cam0.T_imu_cam"), float)
+        T1 = np.array(chain.value("cam1.T_imu_cam"), float)
+        # p_I = T p_C: the right camera's origin sits 95 mm along the left camera's +x
+        offset = np.linalg.inv(T0) @ T1[:, 3]
+        np.testing.assert_allclose(offset[:3], [IR_BASELINE, 0.0, 0.0], atol=1e-6)
+
+    def test_openvins_runs_on_the_live_ir_pair(self):
+        from zstudio.stream import VioRun, find_replay_binary
+        from zstudio.vioconfig import generate, list_templates
+
+        binary = find_replay_binary()
+        if not binary:
+            self.skipTest("ov_msckf_replay is not built")
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        def start(log):
+            config, _ = generate(log, log.cameras, log.imus[0], tmp / "config", template="d455")
+            return VioRun().start_live(config, log, log.cameras, log.imus[0], binary=binary)
+
+        _, run = self._ready_log(8.0, start)
+        self.assertIsNotNone(run, "the live IR pair never became ready")
+        deadline = time.monotonic() + 5
+        while run.running and time.monotonic() < deadline and len(run.frame_times[1]) < 100:
+            time.sleep(0.05)
+        run.stop()
+        run.wait(5)
+        self.assertEqual(run.error, "", run.error)
+        self.assertGreater(min(len(run.frame_times[0]), len(run.frame_times[1])), 100, "both cameras reach the estimator")
+        texts = [r.text for r in run.poll() if type(r).__name__ == "VioMessage"]
+        # Stereo association is off in this estimator until its release (VioManagerOptions::
+        # enforce_stereo_guard): the pair runs as two cameras, each instant's frames in one update.
+        self.assertTrue(any(t.startswith("cameras: 2") for t in texts), texts[:6])
+        finished = next((t for t in texts if t.startswith("finished:")), "")
+        import re
+
+        match = re.search(r"(\d+) frames pushed, (\d+) updates, (\d+) dropped by the ingest", finished)
+        self.assertIsNotNone(match, texts[-6:])
+        pushed, updates, dropped = map(int, match.groups())
+        self.assertGreater(updates, 0.9 * pushed / 2, finished)
+        self.assertLessEqual(dropped, 0.1 * pushed, finished)
+
+    def test_live_calibration_takes_the_ir_pair(self):
+        from zstudio.engine import find_executable, live_calibration_command
+        from zstudio.stream import LiveCalibration
+
+        engine = find_executable("ov_zcalibrate")
+        if not engine:
+            self.skipTest("ov_zcalibrate is not built")
+        if "--stream" not in subprocess.run([engine], capture_output=True, text=True).stdout:
+            self.skipTest("this ov_zcalibrate has no --stream mode")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+
+        def start(log):
+            program, args = live_calibration_command(
+                engine, tmp / "live.bin", tmp / "live.yaml", tmp / "live.json", noise=d455.IMU_NOISE, stop_when_ready=False
+            )
+            return LiveCalibration().start([program] + args, log, log.cameras)
+
+        _, run = self._ready_log(8.0, start)
+        self.assertIsNotNone(run, "the live IR pair never became ready")
+        run.finish()
+        code = run.wait(120)
+        output = "".join(run.poll_lines())
+        statuses = [s for s in map(LiveCalibration.parse_status, output.splitlines()) if s]
+        self.assertTrue(statuses, output[-2000:])
+        self.assertEqual(code, 2, output[-2000:])  # synthetic data never reaches collection
+        self.assertEqual(run.error, "", run.error)
+        live = json.loads((tmp / "live.json").read_text())
+        self.assertEqual(len(live["session"]["source"].get("cameras", [None, None])), 2, live["session"]["source"])
 
 
 class LiveCalibrationTest(unittest.TestCase):

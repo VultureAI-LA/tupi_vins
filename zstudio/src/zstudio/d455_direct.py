@@ -504,19 +504,25 @@ class LiveLog(LogSource):
         cam = self.camera_of_stream(info.stream)
         if cam is None:
             return
-        cam.width, cam.height = info.width, info.height
         cam.info_size = (info.width, info.height)
-        cam.intrinsics = {
-            "k": [float(v) for v in info.k],
-            "d": [float(v) for v in info.d],
-            "model": "plumb_bob",
-            "ros_model": "plumb_bob",
-            "width": info.width,
-            "height": info.height,
-            "rectified": info.rectified,
-            "source": "zstudio_d455_bridge (factory calibration"
-            + (", rectified)" if info.rectified else ")"),
-        }
+        # Through set_recorded: another camera's extrinsics re-apply every camera's rotation from
+        # its recorded intrinsics, which must then hold these (assigned directly, they were lost
+        # for every camera but the first, so a stereo pair never became ready).
+        cam.set_recorded(
+            info.width,
+            info.height,
+            {
+                "k": [float(v) for v in info.k],
+                "d": [float(v) for v in info.d],
+                "model": "plumb_bob",
+                "ros_model": "plumb_bob",
+                "width": info.width,
+                "height": info.height,
+                "rectified": info.rectified,
+                "source": "zstudio_d455_bridge (factory calibration"
+                + (", rectified)" if info.rectified else ")"),
+            },
+        )
 
     def _extrinsic(self, extrinsics):
         if extrinsics.stream in self._extrinsics:
