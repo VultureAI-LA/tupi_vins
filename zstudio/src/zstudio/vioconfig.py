@@ -77,7 +77,7 @@ REQUIRED_KEYS = (
     (
         "use_gpu",
         False,
-        "TrackOCL (libmodal-flow) when this build has it; CPU TrackKLT otherwise",
+        "track on an OpenCL device (gpu_tracker picks TrackOCL or LibreTrackCL); CPU TrackKLT otherwise",
         "use_klt",
     ),
 )

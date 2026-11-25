@@ -633,6 +633,50 @@ class StudioPages(unittest.TestCase):
             self.assertEqual(page._config_grid(), OPENVINS_GRID)
         page.deleteLater()
 
+    def test_the_tracker_choice_selects_the_opencl_tracker(self):
+        """LibreTrackCL is offered when the replay finds a device; the choice is written to the config."""
+        from zstudio.vio_page import VioPage
+
+        page = VioPage(lambda: None)
+        self.addCleanup(page.deleteLater)
+        caps = {"trackers": ["klt", "libretrackcl", "descriptor"], "libretrackcl_device": "Test GPU (PoCL, OpenCL 1.2)"}
+        page._binaries = lambda: [("/opt/ov/bin/ov_msckf_replay", caps)]
+        page._populate_trackers()
+        items = [page.tracker.itemText(i) for i in range(page.tracker.count())]
+        self.assertEqual(items, ["CPU · TrackKLT (default)", "OpenCL · LibreTrackCL (Test GPU (PoCL, OpenCL 1.2))"])
+        page._binaries = lambda: [("/opt/ov/bin/ov_msckf_replay", {"trackers": ["klt", "descriptor"]})]
+        page._populate_trackers()
+        self.assertEqual(page.tracker.count(), 1, "no device: not offered")
+
+        page._binaries = lambda: [("/opt/ov/bin/ov_msckf_replay", caps)]
+        page._populate_trackers()
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "estimator_config.yaml"
+            config.write_text("%YAML:1.0\nuse_klt: true\nnum_pts: 200\n")
+            page.config_path = config
+            page._set_editor(config)
+            page.tracker.setCurrentIndex(1)
+            pset = page.editor.param_set
+            self.assertIs(pset.value("use_gpu"), True)
+            self.assertEqual(pset.value("gpu_tracker"), "libretrackcl")
+            text = pset.file_for(config).render()
+            self.assertLess(text.index("use_klt"), text.index("use_gpu"), "written next to the tracking keys")
+            self.assertLess(text.index("use_gpu"), text.index("gpu_tracker"))
+            # gyro prediction: on by default, and the checkbox turns it off
+            self.assertTrue(page.gyro_prediction_field.isVisibleTo(page))
+            self.assertIs(pset.value("libretrackcl_gyro_prediction"), True)
+            page.gyro_prediction.setChecked(False)
+            self.assertIs(page.editor.param_set.value("libretrackcl_gyro_prediction"), False)
+            page.tracker.setCurrentIndex(0)
+            self.assertIs(page.editor.param_set.value("use_gpu"), False)
+            self.assertFalse(page.gyro_prediction_field.isVisibleTo(page), "a LibreTrackCL setting")
+
+            # an opened configuration's choice shows on the checkbox
+            page.gyro_prediction.setChecked(True)
+            config.write_text("%YAML:1.0\nuse_klt: true\nuse_gpu: true\nlibretrackcl_gyro_prediction: false\n")
+            page._set_editor(config)
+            self.assertFalse(page.gyro_prediction.isChecked())
+
     def test_overview_shows_vio_feature_coverage(self):
         """After a VIO run, the Overview shows the tracked features and their coverage."""
         from types import SimpleNamespace

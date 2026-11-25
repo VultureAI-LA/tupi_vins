@@ -411,9 +411,12 @@ and plots of position, velocity, biases, uncertainty, online extrinsic and
 time-offset calibration and update time all follow the shared playhead, so a
 finished run can be scrubbed. Divergence and never-initialized runs are
 reported. **Save trajectory** writes TUM format for `ov_eval`. The default
-tracker is CPU TrackKLT; an OpenCL TrackOCL option appears when the
-`ov_msckf_replay` found was built with libmodal-flow, which happens
-automatically whenever the build finds it
+tracker is CPU TrackKLT. An OpenCL LibreTrackCL option appears when the
+`ov_msckf_replay` found has an OpenCL device that builds its kernels (any
+OpenCL 1.2 GPU; [docs/libretrackcl.md](../docs/libretrackcl.md)), with a
+**Predict tracks from the gyro** checkbox. An OpenCL TrackOCL option appears
+when that binary was built with libmodal-flow, which happens automatically
+whenever the build finds it
 ([docs/opencl-host-harness.md](../docs/opencl-host-harness.md): any OpenCL ICD,
 no arm64 or VOXL toolchain).
 VIO needs `ov_msckf` built too: add it to the colcon command

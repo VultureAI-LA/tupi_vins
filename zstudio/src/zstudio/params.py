@@ -311,7 +311,25 @@ KNOWN = {
     "use_klt": Meta(
         "KLT optical-flow tracking (otherwise ORB descriptors + matching)", "bool"
     ),
-    "use_gpu": Meta("Use the TrackOCL GPU tracker (VOXL only)", "bool"),
+    "use_gpu": Meta("Track on an OpenCL device (gpu_tracker picks which tracker)", "bool"),
+    "gpu_tracker": Meta(
+        "OpenCL tracker use_gpu selects: TrackOCL (libmodal-flow) if built, else LibreTrackCL",
+        "enum",
+        ("auto", "libretrackcl", "modal_flow"),
+    ),
+    "libretrackcl_gyro_prediction": Meta(
+        "LibreTrackCL: start each track where the gyro predicts it", "bool"
+    ),
+    "libretrackcl_photometric": Meta(
+        "LibreTrackCL: also solve a window's gain and bias where they changed (input without histogram equalization)",
+        "bool",
+    ),
+    "libretrackcl_max_fb_error": Meta(
+        "LibreTrackCL: forward-backward round-trip limit (0 disables the check)", "float", minimum=0, unit="px"
+    ),
+    "libretrackcl_finest_level": Meta(
+        "LibreTrackCL: finest pyramid level tracked (1 skips full resolution)", "int", minimum=0
+    ),
     "num_pts": Meta("Features extracted and tracked per camera", "int", minimum=1),
     "fast_threshold": Meta(
         "FAST corner threshold (lower is more expensive)", "int", minimum=1
@@ -465,7 +483,7 @@ _GROUPS = [
     (r"(force_camera_sync|epoch_mode|async_|physical_camera_clones)", "Camera timing"),
     (r"cam\d+_", "Cameras"),
     (
-        r"(use_klt|use_gpu|num_pts|fast_threshold|grid_x|grid_y|min_px_dist|knn_ratio|track_frequency|downsample_cameras|histogram_method|use_mask|mask\d+)\Z",
+        r"(use_klt|use_gpu|gpu_tracker|libretrackcl_\w+|num_pts|fast_threshold|grid_x|grid_y|min_px_dist|knn_ratio|track_frequency|downsample_cameras|histogram_method|use_mask|mask\d+)\Z",
         "Feature tracking",
     ),
     (r"fi_", "Feature triangulation"),

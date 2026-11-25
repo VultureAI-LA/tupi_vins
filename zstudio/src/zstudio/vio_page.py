@@ -429,10 +429,22 @@ class VioPage(QWidget):
         card.box.addWidget(self.template_field)
         self.tracker = QComboBox()
         self.tracker.setToolTip(
-            "CPU TrackKLT is the default. OpenCL TrackOCL appears when an ov_msckf_replay built with the libmodal-flow host harness is found."
+            "CPU TrackKLT is the default. OpenCL LibreTrackCL appears when ov_msckf_replay finds an OpenCL device "
+            "its kernels build on; OpenCL TrackOCL when it was built with the libmodal-flow host harness."
         )
         self.tracker.currentIndexChanged.connect(lambda *_: self._tracker_changed())
         card.box.addWidget(field("Feature tracker", self.tracker))
+        self.gyro_prediction = QCheckBox("Predict tracks from the gyro")
+        self.gyro_prediction.setChecked(True)
+        self.gyro_prediction.toggled.connect(lambda *_: self._tracker_changed())
+        self.gyro_prediction_field = field(
+            "",
+            self.gyro_prediction,
+            "Each track starts where the gyro says the camera's rotation moved it, so fast turns stay "
+            "trackable. Off, tracks start from their last position, as with TrackKLT.",
+        )
+        self.gyro_prediction_field.setVisible(False)  # a LibreTrackCL setting
+        card.box.addWidget(self.gyro_prediction_field)
         self.start_time = QDoubleSpinBox()
         self.end_time = QDoubleSpinBox()
         for spin in (self.start_time, self.end_time):
@@ -527,7 +539,21 @@ class VioPage(QWidget):
             (p for p, caps in binaries if "ocl" in (caps or {}).get("trackers", [])),
             None,
         )
+        # advertised only by a build whose OpenCL device builds LibreTrackCL's kernels
+        libre, libre_device = next(
+            (
+                (p, caps.get("libretrackcl_device"))
+                for p, caps in binaries
+                if "libretrackcl" in (caps or {}).get("trackers", [])
+            ),
+            (None, None),
+        )
         self.tracker.addItem("CPU · TrackKLT (default)", ("klt", klt))
+        if libre:
+            self.tracker.addItem(
+                f"OpenCL · LibreTrackCL ({libre_device or 'OpenCL device'})",
+                ("libretrackcl", libre),
+            )
         if ocl:
             version = next(
                 (caps.get("modal_flow_version") for p, caps in binaries if p == ocl),
@@ -862,6 +888,12 @@ class VioPage(QWidget):
             self.editor.load_estimator_config(
                 str(path), reference=str(reference) if reference else None
             )
+            # an opened configuration's own choice shows (and is kept) on the checkbox
+            predict = self.editor.param_set.value("libretrackcl_gyro_prediction")
+            if predict is not None:
+                self.gyro_prediction.blockSignals(True)
+                self.gyro_prediction.setChecked(bool(predict))
+                self.gyro_prediction.blockSignals(False)
             self.editor.changed.connect(self._config_touched)
             self.editor_layout.addWidget(self.editor)
         except Exception as error:
@@ -941,36 +973,53 @@ class VioPage(QWidget):
             self._set_editor(self.config_path)
             self.config_edited = True  # chosen by hand: never replaced by a regenerated one
 
+    # the gpu_tracker value of each OpenCL tracker the selector offers
+    GPU_TRACKERS = {"ocl": "modal_flow", "libretrackcl": "libretrackcl"}
+
     def _tracker_changed(self):
-        """Write use_gpu explicitly: some templates (voxl_sim) default it to true."""
+        """Write the tracker choice explicitly: some templates (voxl_sim) default use_gpu to true."""
         kind = (self.tracker.currentData() or ("klt", None))[0]
+        self.gyro_prediction_field.setVisible(kind == "libretrackcl")
         if self.editor is None or self.editor.param_set is None:
             return
         edited = getattr(self, "config_edited", False)  # an automatic edit, not the user's
         try:
-            self._write_use_gpu(kind == "ocl")
+            self._write_param(
+                "use_gpu",
+                kind in self.GPU_TRACKERS,
+                "track on an OpenCL device (gpu_tracker picks which); CPU TrackKLT otherwise",
+                after="use_klt",
+            )
+            if kind in self.GPU_TRACKERS:
+                self._write_param(
+                    "gpu_tracker",
+                    self.GPU_TRACKERS[kind],
+                    "auto, libretrackcl or modal_flow (TrackOCL)",
+                    after="use_gpu",
+                )
+            if kind == "libretrackcl":
+                self._write_param(
+                    "libretrackcl_gyro_prediction",
+                    self.gyro_prediction.isChecked(),
+                    "start each track where the gyro predicts it",
+                    after="gpu_tracker",
+                )
         finally:
             self.config_edited = edited
 
-    def _write_use_gpu(self, wanted):
-        pset = self.editor.param_set
+    def _write_param(self, key, value, comment, after=None):
+        pset, missing = self.editor.param_set, object()
         try:
-            if pset.get("use_gpu") is not None:
-                if pset.value("use_gpu") != wanted:
-                    pset.set("use_gpu", wanted)
+            current = pset.value(key, missing)  # get() raises for a key the files lack
+            if current is not missing:
+                if current != value:
+                    pset.set(key, value)
             else:
-                estimator = pset.file_for(self.config_path)
-                after = "use_klt" if estimator.get("use_klt") is not None else None
-                estimator.add(
-                    "use_gpu",
-                    wanted,
-                    "TrackOCL (libmodal-flow) when built with it; CPU TrackKLT otherwise",
-                    after=after,
-                )
+                pset.file_for(self.config_path).add(key, value, comment, after=after)
                 pset.reindex()
             self.editor.set_param_set(pset)
         except Exception as error:
-            self.notify.emit(f"Could not set use_gpu: {error}", True)
+            self.notify.emit(f"Could not set {key}: {error}", True)
 
     # -- run -------------------------------------------------------------------------
     def start(self, restart=False):

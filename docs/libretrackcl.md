@@ -78,6 +78,8 @@ name; otherwise the first GPU is used. If the device fails mid-run, tracking con
 
 With gyro prediction off, the estimator does not feed the gyro to the tracker at all. Gyro
 prediction applies only to LibreTrackCL: TrackOCL's own IMU seeding stays unwired, as before.
+zstudio offers LibreTrackCL in the VIO page's tracker choice, with a **Predict tracks from the
+gyro** checkbox.
 
 ## Measurements
 
