@@ -594,6 +594,93 @@ class WindowIntegration(unittest.TestCase):
         self.assertIsNone(window.live_log)
 
 
+class LiveVioPage(unittest.TestCase):
+    """Run VIO live from the page: playhead, 3D path and tracks follow the newest estimate.
+
+    A live source's session is not a log, so the window never moves the VIO page's
+    playhead; the page must. When it did not, the path stayed at the first estimate
+    (only the faint "future" line showed) and tracks were looked up at a stale frame.
+    """
+
+    def test_page_follows_the_live_estimate(self):
+        from zstudio.stream import find_replay_binary
+        from zstudio.vioconfig import list_templates
+
+        if not find_replay_binary():
+            self.skipTest("ov_msckf_replay is not built")
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5.QtCore import QSettings
+        import zstudio.window as window_module
+        from zstudio.sources import SourceSettings
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        prefs = str(tmp / "prefs.ini")  # never touch the user's real preferences
+        original = window_module.QSettings
+        window_module.QSettings = lambda *args: original(prefs, QSettings.IniFormat)
+        self.addCleanup(setattr, window_module, "QSettings", original)
+        app = qt_app()
+
+        def wait(condition, seconds):
+            deadline = time.monotonic() + seconds
+            while not condition() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            return condition()
+
+        bridge = FakeBridge(stream_records(seconds=12.0), realtime=True)
+        profile = json.loads((HERE.parent / "config" / "d455_direct.json").read_text())
+        settings = SourceSettings(**{**profile, "bridge_port": bridge.port})
+        window = window_module.StudioWindow()
+
+        def teardown():
+            from PyQt5 import sip
+
+            if not sip.isdeleted(window):
+                window.vio_page.shutdown()
+                window._disconnect_source()  # joins the source thread
+                window.close()
+                dispose(window)
+
+        self.addCleanup(teardown)
+        window.start_source(settings)
+        self.assertTrue(wait(lambda: window.live_log is not None, 8), "live log offered")
+        page = window.vio_page
+        runs = []
+
+        def run_dir():  # keep test runs out of ~/ov_zcalib_sessions
+            path = tmp / f"run{len(runs)}"
+            path.mkdir()
+            runs.append(path)
+            return path
+
+        page._new_run_dir = run_dir
+        page.start()
+        self.assertIsNotNone(page.run, page.notes.text())
+        self.assertTrue(page.run.live)
+        self.assertTrue(
+            wait(lambda: len(page.results.t) > 30 and bool(page.results.track_times), 10),
+            "estimates and tracks arrive",
+        )
+        wait(lambda: False, 0.3)  # a few more polls
+        newest = page.results.t[-1]
+        self.assertAlmostEqual(page.range.playhead, newest, delta=0.25, msg="the playhead follows the estimate")
+        self.assertGreaterEqual(
+            page.view.index, len(page.view.positions) - 8, "the 3D path is drawn up to the newest estimate"
+        )
+        frame = page.camera_view.frame
+        self.assertIsNotNone(frame, "the track view shows a frame")
+        self.assertGreater(len(frame.points), 0, "the track view shows the features the filter tracked")
+        # Seeking leaves live follow and moves the page itself (no window timeline).
+        target = page.results.t[len(page.results.t) // 2]
+        page._user_seek(target)
+        self.assertFalse(page.live_check.isChecked())
+        self.assertAlmostEqual(page.range.playhead, target, delta=1e-6)
+        page.stop()
+
+
 class LiveCalibrationWindow(unittest.TestCase):
     """Calibrate page: Live D455 source -> guidance -> Finish & solve -> report."""
 

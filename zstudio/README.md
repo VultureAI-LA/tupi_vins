@@ -238,9 +238,11 @@ zstudio --connect ~/.local/share/zstudio/config/d455_direct.json
   fed to `ov_msckf_replay` as it arrives, with the `d455` preset (the fork's
   production estimator set, handheld ZUPT, D455 noise) as the default
   template. ZUPT may engage whenever the camera is put down (a 1 px disparity
-  gate; on a recording ending in 19 s of rest it held the estimate to 6 mm). A
-  live run that still diverges (over 10 m/s, or 10 m position sigma) is
-  restarted automatically.
+  gate; on a recording ending in 19 s of rest it held the estimate to 6 mm).
+  The 3D path, the tracked features and the plots follow the newest estimate;
+  seeking leaves live follow. A live run that still diverges (over 10 m/s, or
+  10 m position sigma) is restarted automatically; each restart keeps its own
+  `trajectory_tum_restartN.txt` in the run folder.
 * **Live calibration.** The Calibrate page's *Live D455* source runs
   `ov_zcalibrate --stream`: the engine tracks the RGB camera with TrackKLT
   (recording a replayable `d455_live_*.bin` session as it goes, identical to

@@ -83,6 +83,17 @@ def _get(record, *names, default=None):
 OPENVINS_GRID = (5, 5)
 
 
+def _frame_period(cam, recent=64):
+    """Median frame interval of a camera stream over its last ``recent`` frames.
+
+    Bounded so a live stream that keeps growing costs the same on every refresh.
+    0 when the stream has fewer than two frames.
+    """
+    if len(cam) < 2:
+        return 0.0
+    return float(np.median(np.diff(cam.times[-(recent + 1) :])))
+
+
 class VioResults:
     """Every estimate of one run, columnar for plotting and scrubbing."""
 
@@ -782,7 +793,11 @@ class VioPage(QWidget):
             self.results = VioResults()
             self.console.clear()
             self.run = VioRun()
-            tum_path = str((self.run_dir or self.config_path.parent) / "trajectory_tum.txt")
+            # A restarted live run keeps the diverged segment's trajectory for diagnosis.
+            tum_name = (
+                f"trajectory_tum_restart{self.live_restarts}.txt" if restart else "trajectory_tum.txt"
+            )
+            tum_path = str((self.run_dir or self.config_path.parent) / tum_name)
             if self.is_live:
                 self.run.start_live(
                     str(self.config_path),
@@ -894,7 +909,10 @@ class VioPage(QWidget):
             t, p = self.results.arrays()
             self.view.set_run(t, p, self.results.R, self.results.cams)
             if self.live:
-                self.seek.emit(float(t[-1]))
+                if self.is_live:  # no window timeline: refresh() below draws up to here
+                    self.range.set_playhead(float(t[-1]))
+                else:
+                    self.seek.emit(float(t[-1]))
             speed = float(np.linalg.norm(self.results.v[-1])) if self.results.v else 0.0
             if self.is_live and self.results.initialized_at is not None and not getattr(self, "diverged", False):
                 sigma_pos = getattr(self, "_last_sigma_pos", None)
@@ -968,11 +986,20 @@ class VioPage(QWidget):
     def _set_live(self, on):
         self.live = on
         if on and self.results.t:
-            self.seek.emit(float(self.results.t[-1]))
+            self._seek_to(float(self.results.t[-1]))
 
     def _user_seek(self, t):
         self.live_check.setChecked(False)
-        self.seek.emit(t)
+        self._seek_to(t)
+
+    def _seek_to(self, t):
+        """Move the playhead to ``t``. The window owns a recorded log's timeline and
+        calls set_playhead back; a live source has no window timeline (its session
+        is not a log), so the page moves its own playhead."""
+        if self.is_live:
+            self.set_playhead(t)
+        else:
+            self.seek.emit(t)
 
     # -- playhead ------------------------------------------------------------------------
     def set_playhead(self, t):
@@ -1035,7 +1062,7 @@ class VioPage(QWidget):
         run_cameras = getattr(self, "run_cameras", [])
         if cam.name not in run_cameras or not 0 <= row < len(cam):
             return None
-        period = float(np.median(np.diff(cam.times))) if len(cam) > 1 else 0.05
+        period = _frame_period(cam) or 0.05
         return self.results.tracks_at(
             run_cameras.index(cam.name),
             float(cam.times[row]),
@@ -1055,7 +1082,8 @@ class VioPage(QWidget):
             return
         row = max(0, int(np.searchsorted(cam.times, t, side="right")) - 1)
         provider = self.provider_getter()
-        fps = 1.0 / float(np.median(np.diff(cam.times))) if len(cam) > 1 else 0.0
+        period = _frame_period(cam)
+        fps = 1.0 / period if period else 0.0
         image = None
         if provider is not None:
             provider.set_width(cam_index, view.width() * view.devicePixelRatioF())
