@@ -81,6 +81,27 @@ elseif (OV_USE_MODAL_FLOW)
 endif ()
 add_definitions(-DHAVE_OPENCL=${OV_USE_MODAL_FLOW} -DOV_HAVE_MODAL_FLOW=${OV_USE_MODAL_FLOW})
 
+# LibreTrackCL: the open-source OpenCL tracker (src/track/libretrackcl). It needs only
+# OpenCL 1.2 headers and a loader, so OV_LIBRETRACKCL=AUTO (default) builds it whenever OpenCL is
+# found, on any platform; ON fails without OpenCL; OFF never builds it. It extends TrackKLT, so a
+# build with DISABLE_TRACK_KLT has none.
+set(OV_LIBRETRACKCL "AUTO" CACHE STRING "Build the LibreTrackCL OpenCL tracker: AUTO, ON or OFF")
+if (NOT "$ENV{OV_LIBRETRACKCL}" STREQUAL "")
+    set(OV_LIBRETRACKCL "$ENV{OV_LIBRETRACKCL}")
+endif ()
+set(OV_USE_LIBRETRACKCL 0)
+if (NOT OV_LIBRETRACKCL STREQUAL "OFF" AND NOT DISABLE_TRACK_KLT)
+    find_package(OpenCL QUIET)
+    if (OpenCL_FOUND)
+        set(OV_USE_LIBRETRACKCL 1)
+        message(STATUS "LibreTrackCL OpenCL tracker enabled (OpenCL ${OpenCL_VERSION_STRING})")
+    elseif (OV_LIBRETRACKCL STREQUAL "ON")
+        message(FATAL_ERROR "OV_LIBRETRACKCL=ON, but no OpenCL headers and library were found")
+    else ()
+        message(STATUS "LibreTrackCL unavailable: no OpenCL headers and library found")
+    endif ()
+endif ()
+
 # check if we have our python libs files (will search for python3 then python2 installs)
 # sudo apt-get install python-matplotlib python-numpy python-dev
 # https://cmake.org/cmake/help/v3.10/module/FindPythonLibs.html
@@ -141,6 +162,13 @@ if (OV_CORE_BUILD_TESTS)
     target_include_directories(test_camera_projection PRIVATE ${Boost_INCLUDE_DIRS})
     target_link_libraries(test_camera_projection ov_core_lib ${thirdparty_libraries})
     add_test(NAME test_camera_projection COMMAND test_camera_projection)
+endif ()
+
+# LibreTrackCL against ground truth and OpenCV (skips when no OpenCL device is present).
+if (OV_CORE_BUILD_TESTS AND OV_USE_LIBRETRACKCL)
+    add_executable(test_libretrackcl src/test_libretrackcl.cpp)
+    target_link_libraries(test_libretrackcl ov_core_lib ${thirdparty_libraries})
+    add_test(NAME test_libretrackcl COMMAND test_libretrackcl)
 endif ()
 
 # TrackOCL on the host OpenCL harness (built when a libmodal-flow source tree is used).
