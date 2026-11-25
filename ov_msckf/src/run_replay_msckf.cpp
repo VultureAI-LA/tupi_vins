@@ -311,12 +311,22 @@ public:
     sys_->finish_camera_replay();
 
     const double wall = std::chrono::duration<double>(Clock::now() - start_).count();
-    char summary[512];
+    // Why the ingest dropped frames: the camera buffer's reasons.
+    char reasons[200] = "";
+    if (ingest_dropped_ > 0) {
+      if (auto buffer = sys_->get_camera_buffer())
+        std::snprintf(reasons, sizeof(reasons),
+                      " (buffer: %llu full, %llu late, %llu future-stamped, %llu after finish, %llu unpaired)",
+                      (unsigned long long)buffer->count_drop_full(), (unsigned long long)buffer->count_drop_late(),
+                      (unsigned long long)buffer->count_drop_bogus(), (unsigned long long)buffer->count_drop_finished(),
+                      (unsigned long long)buffer->count_drop_unpaired());
+    }
+    char summary[768];
     std::snprintf(summary, sizeof(summary),
-                  "finished: %llu IMU, %llu frames pushed, %llu updates, %llu dropped by the ingest, %llu by "
+                  "finished: %llu IMU, %llu frames pushed, %llu updates, %llu dropped by the ingest%s, %llu by "
                   "track_frequency, %llu non-monotonic IMU; mean update %.2f ms; %.1f s wall%s",
                   (unsigned long long)imu_count_, (unsigned long long)frames_pushed_, (unsigned long long)updates_,
-                  (unsigned long long)ingest_dropped_, (unsigned long long)rate_dropped_,
+                  (unsigned long long)ingest_dropped_, reasons, (unsigned long long)rate_dropped_,
                   (unsigned long long)dropped_imu_, updates_ ? total_ms_ / updates_ : 0.0, wall,
                   sys_->initialized() ? "" : "; never initialized");
     results_.message(sys_->initialized() ? 0 : 1, summary);
