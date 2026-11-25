@@ -2865,6 +2865,26 @@ void CalibSessionRunner::solve_verify_commit_() {
   enter_(RunnerState::DONE, "session complete");
 }
 
+void CalibSessionRunner::apply_seed_override(SessionSeed &seed, const SeedOverride *seed_override) {
+  if (!seed_override)
+    return;
+  if (seed_override->imu)
+    seed.calib.imu = *seed_override->imu;
+  if (seed_override->Tg)
+    seed.calib.imu.Tg = *seed_override->Tg; // after `imu`: Tg is its own axis, never a side effect
+  if (seed_override->noise)
+    seed.calib.noise = *seed_override->noise;
+  const size_t c = (size_t)seed_override->cam;
+  if (c < seed.calib.cams.size()) {
+    if (seed_override->q_ItoC)
+      seed.calib.cams[c].q_ItoC = *seed_override->q_ItoC;
+    if (seed_override->p_IinC)
+      seed.calib.cams[c].p_IinC = *seed_override->p_IinC;
+    if (seed_override->td)
+      seed.calib.cams[c].td = *seed_override->td;
+  }
+}
+
 bool CalibSessionRunner::run_replay(const std::string &record_path, const SessionConfig &cfg, SessionReport &out,
                                     const SeedOverride *seed_override) {
   SessionRecordReader rd;
@@ -2878,23 +2898,7 @@ bool CalibSessionRunner::run_replay(const std::string &record_path, const Sessio
   // may be patched so ONE recorded session can be scored across the seeding
   // matrix (blind vs chain-seeded, per block).
   SessionSeed seed = rd.seed();
-  if (seed_override) {
-    if (seed_override->imu)
-      seed.calib.imu = *seed_override->imu;
-    if (seed_override->Tg)
-      seed.calib.imu.Tg = *seed_override->Tg; // after `imu`: Tg is its own axis, never a side effect
-    if (seed_override->noise)
-      seed.calib.noise = *seed_override->noise;
-    const size_t c = (size_t)seed_override->cam;
-    if (c < seed.calib.cams.size()) {
-      if (seed_override->q_ItoC)
-        seed.calib.cams[c].q_ItoC = *seed_override->q_ItoC;
-      if (seed_override->p_IinC)
-        seed.calib.cams[c].p_IinC = *seed_override->p_IinC;
-      if (seed_override->td)
-        seed.calib.cams[c].td = *seed_override->td;
-    }
-  }
+  apply_seed_override(seed, seed_override);
   CalibSessionRunner runner(cfg, seed);
   bool is_imu = false;
   RawImu s;

@@ -10,6 +10,15 @@
  * format this tool replays.
  *
  *   --replay <session.bin>   run the calibrator over a recorded session (CI path)
+ *   --stream <session.bin>   LIVE host session: read an ov_core sensor stream
+ *                            (OVSS v1) on stdin, track it with TrackKLT
+ *                            (CaptureCore, recording <session.bin> exactly as
+ *                            ov_zcalib_track would) and feed the same session
+ *                            runner as each sample arrives. Prints one
+ *                            "[live] ..." status line per second of stream time
+ *                            (state, windows, readiness, motion prompt);
+ *                            --stop-when-ready ends collection once the
+ *                            information target is met, else the end record does.
  *   --voxl <log000N_dir>     convert a voxl-logger log (KLT at the per-unit
  *                            intrinsics shipped inside the log), then calibrate
  *   --selftest               seed-identity writeback smoke test
@@ -33,6 +42,10 @@
 #include <sys/utsname.h>
 
 #include "utils/VoxlLogFeeder.h"
+#ifndef DISABLE_TRACK_KLT
+#include "ros/CaptureCore.h"
+#include "utils/sensor_stream.h"
+#endif
 #include "utils/YamlWriteback.h"
 #include "utils/ReportJson.h"
 #include "core/CalibSessionRunner.h"
@@ -73,7 +86,9 @@ static void print_report(const SessionReport &rep) {
 }
 
 int main(int argc, char **argv) {
-  std::string replay_path, voxl_dir, out_yaml = "ov_zcalib_result.yaml";
+  std::string replay_path, voxl_dir, stream_record, out_yaml = "ov_zcalib_result.yaml";
+  bool stop_when_ready = false;
+  int stream_features = 200;
   std::string report_json;
   bool temperature_unavailable = false;
   // Line buffering lets desktop/ROS process supervisors display progress promptly.
@@ -128,6 +143,12 @@ int main(int argc, char **argv) {
     auto arg = [&](const char *n) { return !std::strcmp(argv[i], n); };
     if (arg("--replay") && i + 1 < argc)
       replay_path = argv[++i];
+    else if (arg("--stream") && i + 1 < argc)
+      stream_record = argv[++i];
+    else if (arg("--stop-when-ready"))
+      stop_when_ready = true;
+    else if (arg("--features") && i + 1 < argc)
+      stream_features = std::atoi(argv[++i]);
     else if (arg("--voxl") && i + 1 < argc)
       voxl_dir = argv[++i];
     else if (arg("--ext-rpy") && i + 3 < argc) {
@@ -266,7 +287,7 @@ int main(int argc, char **argv) {
     ReportMeta meta;
     meta.source_kind = source;
     meta.source_path = path;
-    meta.tracker = source == "log" ? "TrackKLT" : "none (record)";
+    meta.tracker = (source == "log" || source == "stream") ? "TrackKLT" : "none (record)";
     meta.binary = argv[0];
     meta.out_yaml = out_yaml;
     meta.record_path = record;
@@ -583,6 +604,152 @@ int main(int argc, char **argv) {
 #endif // DISABLE_TRACK_KLT
   }
 
+  if (!stream_record.empty()) {
+#ifdef DISABLE_TRACK_KLT
+    std::printf("--stream is host-only (device build strips TrackKLT); live device sessions run in "
+                "voxl-open-vins-server --calibrate\n");
+    return 1;
+#else
+    // Live host session. The record is written as the data arrives (same
+    // CaptureCore/TrackKLT as ov_zcalib_track), so --replay of it reproduces
+    // this run; the runner is fed the identical RawImu/FrameObs stream.
+    SessionProfile prof = SessionProfile::LIBRARY;
+    if (profile_ovr == "voxl")
+      prof = SessionProfile::VOXL;
+    else if (profile_ovr == "flight")
+      prof = SessionProfile::VOXL_FLIGHT;
+    else if (!profile_ovr.empty() && profile_ovr != "library") {
+      std::printf("unknown --profile '%s' (voxl|flight|library)\n", profile_ovr.c_str());
+      return 1;
+    }
+    const char *pname = apply_profile_tag(cfg, prof, cam_mode);
+    if (!pname) {
+      std::printf("profile not supported by ov_zcalibrate\n");
+      return 1;
+    }
+    apply_cli_overrides(cfg);
+    using namespace ov_core::sensor_stream;
+    SessionReport rep;
+    std::unique_ptr<ov_zcalib::CaptureCore> core;
+    std::unique_ptr<CalibSessionRunner> runner;
+    bool stream_complete = false, record_ok = false;
+    try {
+      std::setvbuf(stdin, nullptr, _IOFBF, 1 << 20);
+      SensorStreamReader reader(stdin);
+      reader.read_header();
+      std::vector<StreamCamera> cameras;
+      StreamRecord record = reader.next();
+      while (record == StreamRecord::Camera) {
+        cameras.push_back(reader.camera());
+        record = reader.next();
+      }
+      if (cameras.empty())
+        throw std::runtime_error("the stream declares no cameras");
+      std::vector<ov_zcalib::CaptureCore::CameraTiming> timing(cameras.size());
+      for (const auto &c : cameras) {
+        if (c.cam >= cameras.size())
+          throw std::runtime_error("camera ids must be contiguous from 0");
+        timing[c.cam] = {c.readout_s, 0.0, false};
+      }
+      ImuNoise noise;
+      if (have_noise_ovr) {
+        noise.sigma_w = noise_ovr[0];
+        noise.sigma_wb = noise_ovr[1];
+        noise.sigma_a = noise_ovr[2];
+        noise.sigma_ab = noise_ovr[3];
+      }
+      core = std::make_unique<ov_zcalib::CaptureCore>(stream_record, timing, stream_features, noise);
+      for (const auto &c : cameras) {
+        if (c.fx <= 0 || c.fy <= 0)
+          throw std::runtime_error("camera " + std::to_string(c.cam) + " (" + c.name + ") has no intrinsics");
+        core->configure(c.width, c.height, {c.fx, c.fy, c.cx, c.cy}, c.distortion,
+                        c.model == StreamModel::Equidistant ? "equidistant" : "plumb_bob", c.cam);
+      }
+      if (!core->ready())
+        throw std::runtime_error("cameras could not be configured");
+      SessionSeed seed = core->seed();
+      seed.cam_mode = cfg.cam_mode;
+      CalibSessionRunner::apply_seed_override(seed, ovr_p);
+      runner = std::make_unique<CalibSessionRunner>(cfg, seed);
+      std::printf("[live] profile %s (cam_mode %d); %zu camera(s); recording %s\n", pname, cfg.cam_mode,
+                  cameras.size(), stream_record.c_str());
+
+      auto state_name = [](RunnerState st) {
+        switch (st) {
+        case RunnerState::SETTLE: return "SETTLE";
+        case RunnerState::BOOTSTRAP: return "BOOTSTRAP";
+        case RunnerState::COLLECT: return "COLLECT";
+        case RunnerState::THERMAL_HOLD: return "THERMAL_HOLD";
+        case RunnerState::SOLVE_REFINE: return "SOLVE_REFINE";
+        case RunnerState::VERIFY: return "VERIFY";
+        case RunnerState::COMMIT: return "COMMIT";
+        case RunnerState::DONE: return "DONE";
+        case RunnerState::ABORT: return "ABORT";
+        }
+        return "UNKNOWN";
+      };
+      double last_status = -1e300;
+      for (; record != StreamRecord::End; record = reader.next()) {
+        if (record == StreamRecord::Camera)
+          throw std::runtime_error("camera records must precede sensor data");
+        double now = 0.0;
+        if (record == StreamRecord::Imu) {
+          const StreamImu &s = reader.imu();
+          RawImu sample;
+          sample.timestamp = now = s.t;
+          sample.wm << s.w[0], s.w[1], s.w[2];
+          sample.am << s.a[0], s.a[1], s.a[2];
+          sample.temp_c = std::isfinite(s.temperature_c) ? s.temperature_c : 0.0;
+          core->imu(sample);
+          runner->feed_imu(sample);
+        } else {
+          StreamFrame &f = reader.frame();
+          if (f.cam >= cameras.size())
+            throw std::runtime_error("frame for undeclared camera " + std::to_string(f.cam));
+          const cv::Mat gray(f.height, f.width, CV_8UC1, f.pixels.data());
+          now = f.t;
+          runner->feed_frame(core->image(gray, f.t, f.cam, double(f.exposure_s)));
+        }
+        const RunnerState st = runner->state();
+        if (st == RunnerState::ABORT || st == RunnerState::DONE)
+          break; // the runner ended the session itself (e.g. bootstrap timeout)
+        if (now - last_status >= 1.0) {
+          last_status = now;
+          const bool collecting = st == RunnerState::COLLECT || st == RunnerState::THERMAL_HOLD;
+          const CalibSessionRunner::CollectStatus cs = collecting ? runner->collect_status()
+                                                                  : CalibSessionRunner::CollectStatus();
+          std::printf("[live] t=%.1f state=%s retained=%d fusable=%d min_eig=%.3e ready=%d prompt=%s\n",
+                      now, state_name(st), cs.n_retained, cs.n_fusable, cs.min_eig, cs.ready ? 1 : 0,
+                      runner->report().prompt.c_str());
+          if (collecting && cs.ready && stop_when_ready) {
+            std::printf("[live] information target met: ending collection\n");
+            break;
+          }
+        }
+      }
+      stream_complete = true;
+    } catch (const std::exception &error) {
+      std::printf("[live] stream error: %s\n", error.what());
+      if (runner)
+        runner->abort(std::string("live stream failed: ") + error.what());
+    }
+    if (core)
+      record_ok = core->close();
+    if (!runner) {
+      rep.final_state = RunnerState::ABORT;
+      rep.abort_reason = "live stream ended before the cameras were configured";
+    } else {
+      if (stream_complete && !record_ok)
+        runner->abort("the session record could not be completed");
+      rep = runner->finish();
+    }
+    print_report(rep);
+    if (!save_report(rep, "stream", "stdin", pname, stream_record))
+      return 3;
+    return rep.final_state == RunnerState::DONE ? 0 : 2;
+#endif
+  }
+
   if (!replay_path.empty()) {
     // The record is SELF-DESCRIBING: rebuild the producing session's profile
     // from its header before solving, so a device session
@@ -633,7 +800,7 @@ int main(int argc, char **argv) {
     return rep.final_state == RunnerState::DONE ? 0 : 2;
   }
 
-  std::printf("usage: ov_zcalibrate --replay <session.bin> | --voxl <log_dir> | --selftest [options]\n");
+  std::printf("usage: ov_zcalibrate --replay <session.bin> | --voxl <log_dir> | --stream <session.bin> | --selftest [options]\n");
   std::printf("       --out <yaml> --report-json <json> --cam-mode {0|1|2} --solve-budget-s <s> --threads <n>\n");
   std::printf("(live device sessions run in-process: voxl-open-vins-server --calibrate)\n");
   return 1;

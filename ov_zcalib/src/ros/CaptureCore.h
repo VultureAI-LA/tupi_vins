@@ -59,6 +59,9 @@ public:
   }
 
   bool ready() const { return tracker_ != nullptr; }
+  /// The session seed written to the record header (valid once ready()); a
+  /// live calibration runner starts from the same seed a replay would.
+  const SessionSeed &seed() const { return seed_; }
   void configure(int width, int height, const std::vector<double> &intrinsics,
                  const std::vector<double> &distortion,
                  const std::string &model, size_t camera = 0) {

@@ -424,6 +424,9 @@ public:
   /// Convenience: full replay run from a session record.
   static bool run_replay(const std::string &record_path, const SessionConfig &cfg, SessionReport &out,
                          const SeedOverride *seed_override = nullptr);
+  /// Patch a session seed with per-block overrides (what run_replay does to the
+  /// recorded seed); live sessions apply the same patch to their capture seed.
+  static void apply_seed_override(SessionSeed &seed, const SeedOverride *seed_override);
 
 private:
   friend struct CalibCollectionTestAccess; ///< deterministic information-only collection regressions
