@@ -294,10 +294,13 @@ kept. The bridge's command-line options set the values it starts with.
 * **Capturing.** Start *still* for 2–3 s, then move. Both consumers need that
   order: OpenVINS initializes on the first motion after rest, and zcalib
   takes its gyro-bias baseline from the still start before its bootstrap needs
-  rotation about every axis. Keep motion brisk but smooth (well under
-  ~2 rad/s): fast rotation blurs frames until the tracker loses every feature,
-  and VIO's velocity error from such a gap survives a later stop (ZUPT holds
-  position, not velocity). Calibrations need a minute or more of motion.
+  rotation about every axis. Move smoothly, about a quarter turn per second
+  (1.5 rad/s or less); live calibration shows the measured rotation rate
+  against that. Fast rotation blurs frames until the tracker loses features:
+  a live session swept at 2.5-5.7 rad/s had 17 of its 19 windows rejected by
+  zcalib's seed gates. VIO's velocity error from such a gap also survives a
+  later stop (ZUPT holds position, not velocity). Calibrations need a minute
+  or more of motion.
 
 ### Dependencies
 

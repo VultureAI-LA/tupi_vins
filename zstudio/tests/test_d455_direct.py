@@ -215,6 +215,29 @@ class ResumableRecords(unittest.TestCase):
         self.assertEqual([type(r).__name__ for r in first + rest], [type(r).__name__ for r in whole])
 
 
+class LiveCalibrationMotion(unittest.TestCase):
+    """Live calibration shows the measured rotation rate against what zcalib can use."""
+
+    def test_rotation_rate_and_its_verdict(self):
+        from zstudio.calibration_page import CalibrationPage
+        from PyQt5.QtCore import QSettings
+
+        log = live_log_from(stream_records(seconds=1.0))
+        rate = d455.recent_rotation_rate(log)
+        self.assertAlmostEqual(rate, np.linalg.norm([0.01, -0.02, 0.005]), places=6)
+        self.assertIsNone(d455.recent_rotation_rate(None))
+        qt_app()
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        page = CalibrationPage(QSettings(str(tmp / "prefs.ini"), QSettings.IniFormat))
+        self.addCleanup(dispose, page)
+        for value, words in ((0.8, "good pace"), (2.0, "a little slower"), (4.0, "too fast")):
+            page.live_motion(value)
+            self.assertIn(words, page.motion.text())
+        page.live_motion(None)
+        self.assertEqual(page.motion.text(), "")
+
+
 class Subscriptions(unittest.TestCase):
     def test_bounded_subscription_drops_oldest_images_never_imu(self):
         sub = d455.Subscription(max_images=2)

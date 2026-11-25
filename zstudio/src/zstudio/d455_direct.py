@@ -73,6 +73,24 @@ LIVE_FRAMES = 90  # decoded frames kept per camera for display (3 s at 30 fps)
 # OpenVINS preset: upstream rs_d455 values inflated x5 (white) and x10 (walk).
 IMU_NOISE = (1.0272083e-3, 1.110622e-4, 1.03824537e-2, 4.1327852e-3)
 READY_IMU_S = 3.0  # IMU history before the live log is offered to VIO/recording
+# Live calibration motion: zcalib's seed gates reject windows swept faster than
+# this (a session at 2.5-5.7 rad/s lost 17 of 19 windows to blur and flow).
+SMOOTH_RATE = 1.5  # rad/s, about a quarter turn per second
+TOO_FAST_RATE = 2.5  # rad/s
+
+
+def recent_rotation_rate(live, seconds=0.5):
+    """Mean gyro magnitude [rad/s] over the live log's last ``seconds`` of IMU, or None."""
+    if live is None or not live.imus:
+        return None
+    with live.lock:
+        rows = live.imus[0].data
+        if rows is None or len(rows) < 2:
+            return None
+        times = rows[:, 0]
+        first = int(np.searchsorted(times, times[-1] - seconds))
+        gyro = np.asarray(rows[first:, 1:4], float)
+    return float(np.mean(np.linalg.norm(gyro, axis=1))) if len(gyro) else None
 
 
 def camera_frame(stream):

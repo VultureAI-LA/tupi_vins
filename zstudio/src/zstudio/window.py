@@ -2052,6 +2052,9 @@ class StudioWindow(QMainWindow):
         if run is None:
             self.live_calibration_timer.stop()
             return
+        from .d455_direct import recent_rotation_rate
+
+        self.calibration_page.live_motion(recent_rotation_rate(self.live_log))
         text = "".join(run.poll_lines())
         if text:
             self.log(text)

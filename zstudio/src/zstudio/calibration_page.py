@@ -32,6 +32,7 @@ from PyQt5.QtWidgets import (
 
 from .engine import find_executable
 from .widgets import (
+    AMBER,
     GREEN,
     MUTED,
     RED,
@@ -70,10 +71,15 @@ SOURCES = (
 
 
 # What to do with the camera while a live session is in each runner state.
+# Smooth beats fast: zcalib's seed gates reject windows swept at several rad/s
+# (blur and image flow), so the guidance gives a speed, and the page shows the
+# measured rotation rate against it.
 LIVE_GUIDANCE = {
     "SETTLE": "Hold the camera still for about 2 s (gyro bias baseline).",
-    "BOOTSTRAP": "Rotate briskly about all three axes (tilt, pan, roll) with texture in view.",
-    "COLLECT": "Keep moving: rotate about every axis and add some translation.",
+    "BOOTSTRAP": "Rotate smoothly about each axis in turn (tilt, pan, roll), about a quarter "
+    "turn per second, with texture 1-3 m away in view.",
+    "COLLECT": "Keep moving smoothly: rotate about every axis and add some translation, at "
+    "most a quarter turn per second.",
     "THERMAL_HOLD": "The IMU temperature is changing; keep the camera moving gently.",
     "SOLVE_REFINE": "Solving; the camera can rest.",
     "VERIFY": "Verifying on held-out windows.",
@@ -270,6 +276,10 @@ class CalibrationPage(QWidget):
         self.guidance.setWordWrap(True)
         self.guidance.hide()
         side.box.addWidget(self.guidance)
+        self.motion = label("", 10, MUTED, bold=True)  # live: measured rotation rate
+        self.motion.setWordWrap(True)
+        self.motion.hide()
+        side.box.addWidget(self.motion)
         self.status = label("Not started", 10, MUTED)
         self.status.setWordWrap(True)
         side.box.addWidget(self.status)
@@ -625,6 +635,8 @@ class CalibrationPage(QWidget):
         self.finish_button.setVisible(live)
         self.finish_button.setEnabled(live)
         self.guidance.setVisible(live)
+        self.motion.setVisible(live)
+        self.motion.setText("")
         if live:
             self.guidance.setText(LIVE_GUIDANCE["SETTLE"])
         for widget in (
@@ -694,6 +706,22 @@ class CalibrationPage(QWidget):
         self.guidance.setStyleSheet(
             f"color:{GREEN if status['ready'] else TEXT}; background:transparent;"
         )
+
+    def live_motion(self, rate):
+        """The live camera's rotation rate [rad/s] against what calibration can use."""
+        from .d455_direct import SMOOTH_RATE, TOO_FAST_RATE
+
+        if rate is None:
+            self.motion.setText("")
+            return
+        if rate <= SMOOTH_RATE:
+            text, color = f"Rotation {rate:.1f} rad/s · good pace", GREEN
+        elif rate <= TOO_FAST_RATE:
+            text, color = f"Rotation {rate:.1f} rad/s · a little slower", AMBER
+        else:
+            text, color = f"Rotation {rate:.1f} rad/s · too fast: blurred windows are rejected", RED
+        self.motion.setText(text)
+        self.motion.setStyleSheet(f"color:{color}; background:transparent;")
 
     def _finish(self):
         self.finish_button.setEnabled(False)
