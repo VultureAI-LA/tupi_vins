@@ -1116,6 +1116,55 @@ def find_replay_binary(tracker=None):
     return ""
 
 
+class _InputCopy:
+    """The estimator's input, written to its pipe and to a replay file.
+
+    ``ov_msckf_replay CONFIG < file`` then reproduces the run: frames the bounded live
+    queue dropped never reached the estimator and are not in the file either. The copy
+    never stops a run: a failing write (a full disk) closes the file, keeps what it
+    holds, and the estimator carries on.
+    """
+
+    def __init__(self, primary, path):
+        self.primary = primary
+        self.path = Path(path)
+        self.copy = open(self.path, "wb", buffering=1 << 20)
+        self.failed = ""
+
+    def write(self, data):
+        written = self.primary.write(data)
+        if self.copy is not None:
+            try:
+                self.copy.write(data)
+            except OSError as error:
+                self.failed = str(error)
+                self._close_copy()
+        return written
+
+    def flush(self):
+        self.primary.flush()
+        if self.copy is not None:
+            try:
+                self.copy.flush()
+            except OSError as error:
+                self.failed = str(error)
+                self._close_copy()
+
+    def _close_copy(self):
+        try:
+            self.copy.close()
+        except OSError:
+            pass
+        self.copy = None
+
+    def close(self):
+        try:
+            self.primary.close()
+        finally:
+            if self.copy is not None:
+                self._close_copy()
+
+
 class VioRun:
     """One ov_msckf_replay process fed from a LogSource; never blocks the caller.
 
@@ -1126,6 +1175,7 @@ class VioRun:
 
     def __init__(self):
         self.process = None
+        self.input_copy = None
         self.frame_times = []
         self.cameras = []
         self.stream_offset = 0.0
@@ -1265,13 +1315,14 @@ class VioRun:
             self._threads.append(thread)
 
     def start_live(
-        self, config_path, live, cameras, imu, binary=None, tum_path=None, on_line=None
+        self, config_path, live, cameras, imu, binary=None, tum_path=None, on_line=None, input_path=None
     ):
         """Run OpenVINS on a growing ``LiveLog`` (D455 direct) in real time.
 
         Records arriving after this call are streamed as they come; results use
         the live log's time base (seconds since its first record). Runs until
-        ``stop()`` or until the source ends.
+        ``stop()`` or until the source ends. ``input_path`` keeps a copy of exactly
+        what the estimator received, so the run can be replayed offline.
         """
         if self.running:
             raise RuntimeError("a VIO run is already active")
@@ -1309,6 +1360,11 @@ class VioRun:
             bufsize=0,
         )
         stdin = io.BufferedWriter(self.process.stdin, buffer_size=1 << 20)
+        if input_path:
+            try:
+                stdin = self.input_copy = _InputCopy(stdin, input_path)
+            except OSError as error:
+                self.error = f"cannot keep the input in {input_path}: {error}"
         # Bounded: an estimator slower than real time gets the newest frames at
         # bounded latency instead of an ever-growing backlog (IMU is never dropped).
         subscription = live.subscribe(max_images=LIVE_MAX_QUEUED_FRAMES * len(cameras))

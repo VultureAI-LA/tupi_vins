@@ -88,6 +88,7 @@ def _get(record, *names, default=None):
 OPENVINS_GRID = (5, 5)
 NO_CONFIG = "Run VIO generates the configuration from this setup."
 MIN_IMU_HZ = 100.0  # below this OpenVINS' propagation between frames degrades
+KEEP_INPUT_RUNS = 3  # live runs whose input stream is kept (video is ~9 MB/s)
 
 
 def preset_summary(name):
@@ -468,6 +469,15 @@ class VioPage(QWidget):
             "Feed speed", self.speed, "How fast the log reaches the estimator; real time replays it as recorded."
         )
         advanced.body.addWidget(self.speed_field)
+        self.keep_input = QCheckBox("Keep each live run's input for replay")
+        self.keep_input.setChecked(True)
+        self.keep_input_field = field(
+            "",
+            self.keep_input,
+            f"input.ovss in the run folder (about 9 MB per second of video; the newest {KEEP_INPUT_RUNS} live runs "
+            "keep theirs): ov_msckf_replay config/estimator_config.yaml < input.ovss repeats the run.",
+        )
+        advanced.body.addWidget(self.keep_input_field)
         self.generate_button = button("Preview configuration", self.generate, "tune")
         self.open_config_button = button("Open configuration…", self.open_config, "folder")
         advanced.body.addLayout(row(self.generate_button, self.open_config_button, None))
@@ -988,6 +998,11 @@ class VioPage(QWidget):
             )
             tum_path = str((self.run_dir or self.config_path.parent) / tum_name)
             if self.is_live:
+                input_path = None
+                if self.keep_input.isChecked():
+                    input_path = Path(tum_path).with_name(
+                        f"input_restart{self.live_restarts}.ovss" if restart else "input.ovss"
+                    )
                 self.run.start_live(
                     str(self.config_path),
                     self.log,
@@ -996,6 +1011,7 @@ class VioPage(QWidget):
                     binary=binary,
                     tum_path=tum_path,
                     on_line=self._line,
+                    input_path=input_path,
                 )
             else:
                 self.run.start(
@@ -1038,9 +1054,10 @@ class VioPage(QWidget):
         """A live run diverged: restart the estimator on the arriving data."""
         if run is not self.run or not self.is_live:
             return
-        self.live_restarts = getattr(self, "live_restarts", 0) + 1
         self.timer.stop()
         run.stop()
+        self._keep_log(run)
+        self.live_restarts = getattr(self, "live_restarts", 0) + 1
         self.run = None
         self.start(restart=True)
         if self.run is not None:
@@ -1052,6 +1069,39 @@ class VioPage(QWidget):
                 "for a moment to re-initialize; avoid fast rotation in dim light (motion blur)."
             )
         self.notify.emit(f"Live VIO diverged ({why}); restarted the estimator.", True)
+
+    def _keep_log(self, run):
+        """The estimator log beside the run's trajectory (and input, for a live run)."""
+        folder = self.run_dir or (self.config_path.parent if self.config_path else None)
+        if folder is None:
+            return
+        restarts = getattr(self, "live_restarts", 0)
+        name = f"estimator_restart{restarts}.log" if restarts else "estimator.log"
+        text = self.console.toPlainText()
+        copy = getattr(run, "input_copy", None)
+        if copy is not None and copy.failed:
+            text += f"\n[vio] the input copy stopped early: {copy.failed}"
+        try:
+            (Path(folder) / name).write_text(text + "\n", encoding="utf-8")
+        except OSError:
+            return
+        if copy is not None:
+            self._prune_inputs(Path(folder).parent)
+
+    @staticmethod
+    def _prune_inputs(root):
+        """Keep the input streams of the newest KEEP_INPUT_RUNS live runs under ``root``."""
+        runs = sorted(
+            {path.parent for path in root.glob("*/input*.ovss")},
+            key=lambda folder: max(p.stat().st_mtime for p in folder.glob("input*.ovss")),
+            reverse=True,
+        )
+        for folder in runs[KEEP_INPUT_RUNS:]:
+            for path in folder.glob("input*.ovss"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
     def _line(self, text):
         self._pending_lines = getattr(self, "_pending_lines", [])
@@ -1148,6 +1198,7 @@ class VioPage(QWidget):
             summary = getattr(run, "summary", None)
             if summary:
                 self.console.appendPlainText(f"[vio] summary: {summary}")
+            self._keep_log(run)
             missing = getattr(run, "missing_keys", None)
             error = getattr(run, "error", None)
             if missing:

@@ -894,6 +894,70 @@ class LiveVioPage(unittest.TestCase):
         self.assertFalse(page.live_check.isChecked())
         self.assertAlmostEqual(page.range.playhead, target, delta=1e-6)
         page.stop()
+        self.assertTrue(wait(lambda: page.run is None, 10), "the run ends")
+        # The run keeps what the estimator saw and said, so it can be repeated offline.
+        folder = runs[0]
+        recorded = folder / "input.ovss"
+        self.assertTrue(recorded.is_file() and recorded.stat().st_size > 100000, "the live input is kept")
+        self.assertIn("[vio]", (folder / "estimator.log").read_text())
+        import io
+        from zstudio.stream import VioState, read_results
+
+        with recorded.open("rb") as stream:
+            replay = subprocess.run(
+                [find_replay_binary(), str(page.config_path), "--time-offset", "1.0"],
+                stdin=stream, capture_output=True, timeout=120,
+            )
+        self.assertEqual(replay.returncode, 0, replay.stderr[-2000:])
+        states = [r for r in read_results(io.BytesIO(replay.stdout)) if isinstance(r, VioState)]
+        self.assertEqual(len(states), len(page.results.t), "the replay processes exactly the frames the live run did")
+        np.testing.assert_allclose([r.t for r in states], page.results.t, atol=1e-6)
+
+    def test_only_the_newest_live_inputs_are_kept(self):
+        from zstudio.vio_page import KEEP_INPUT_RUNS, VioPage
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for i in range(KEEP_INPUT_RUNS + 2):
+            folder = tmp / f"run{i}"
+            folder.mkdir()
+            (folder / "input.ovss").write_bytes(b"x")
+            (folder / "trajectory_tum.txt").write_text("#\n")
+            os.utime(folder / "input.ovss", (1000 + i, 1000 + i))
+        VioPage._prune_inputs(tmp)
+        kept = sorted(p.parent.name for p in tmp.glob("*/input.ovss"))
+        self.assertEqual(kept, [f"run{i}" for i in range(2, KEEP_INPUT_RUNS + 2)])
+        self.assertEqual(len(list(tmp.glob("*/trajectory_tum.txt"))), KEEP_INPUT_RUNS + 2, "only inputs are pruned")
+
+    def test_a_failing_copy_never_stops_the_estimator_input(self):
+        import io
+        from zstudio.stream import _InputCopy
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pipe = io.BytesIO()
+        copy = _InputCopy(pipe, tmp / "input.ovss")
+        copy.write(b"abc")
+
+        class Full:
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        copy.copy.flush()
+        copy.copy.close()
+        copy.copy = Full()
+        copy.write(b"def")
+        copy.flush()
+        self.assertEqual(pipe.getvalue(), b"abcdef", "the estimator still gets everything")
+        self.assertIn("No space", copy.failed)
+        self.assertIsNone(copy.copy)
+        self.assertEqual((tmp / "input.ovss").read_bytes(), b"abc", "the copy keeps what it holds")
 
 
 class LiveCalibrationWindow(unittest.TestCase):

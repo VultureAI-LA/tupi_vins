@@ -273,7 +273,11 @@ kept. The bridge's command-line options set the values it starts with.
   The 3D path, the tracked features and the plots follow the newest estimate;
   seeking leaves live follow. A live run that still diverges (over 10 m/s, or
   10 m position sigma) is restarted automatically; each restart keeps its own
-  `trajectory_tum_restartN.txt` in the run folder.
+  `trajectory_tum_restartN.txt` in the run folder. Every live run also keeps
+  its estimator log and, unless turned off under Advanced, exactly what the
+  estimator received (`input.ovss`, about 9 MB/s of video; the newest three
+  runs keep theirs), so a run can be repeated offline:
+  `ov_msckf_replay config/estimator_config.yaml --time-offset 1 < input.ovss`.
 * **Live calibration.** The Calibrate page's *Live D455* source runs
   `ov_zcalibrate --stream`: the engine tracks the RGB camera with TrackKLT
   (recording a replayable `d455_live_*.bin` session as it goes, identical to
