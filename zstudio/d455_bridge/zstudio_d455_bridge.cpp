@@ -6,7 +6,10 @@
 //
 // Wire format (little-endian), one message per record:
 //   header (24 B): char magic[4] = "ZD45", u8 type, u8 stream, u16 flags,
-//                  u32 payload_bytes, u32 reserved, f64 stamp_s
+//                  u32 payload_bytes, u32 frame_set, f64 stamp_s
+//                  frame_set (IMAGE): images delivered together share it (the
+//                  left and right IR of one instant, RGB when synchronized);
+//                  a slow client loses whole frame sets (outbox.h). 0 = none.
 //   type 0 HELLO : UTF-8 JSON describing the device and the settings in use
 //                  (also what it offers: "offers", and "config_error" when a
 //                  CONFIG request could not be applied)
@@ -57,6 +60,7 @@
 
 #include "brightness.h"
 #include "imu_merge.h"
+#include "outbox.h"
 #include "rectify.h"
 
 #include <arpa/inet.h>
@@ -261,9 +265,9 @@ bool runtime_options(const std::string &text, const Options &startup, Options &o
 
 std::vector<uint8_t> message(MsgType type, uint8_t stream, uint16_t flags, double stamp,
                              const void *payload, size_t bytes, const void *extra = nullptr,
-                             size_t extra_bytes = 0) {
+                             size_t extra_bytes = 0, uint32_t frame_set = 0) {
   std::vector<uint8_t> out(24 + bytes + extra_bytes);
-  uint32_t total = static_cast<uint32_t>(bytes + extra_bytes), reserved = 0;
+  uint32_t total = static_cast<uint32_t>(bytes + extra_bytes), reserved = frame_set;
   std::memcpy(out.data(), "ZD45", 4);
   out[4] = type;
   out[5] = stream;
@@ -276,59 +280,7 @@ std::vector<uint8_t> message(MsgType type, uint8_t stream, uint16_t flags, doubl
   return out;
 }
 
-// Single-client outbox. Live consumers want the newest image, not a backlog:
-// at most kMaxImages images wait, and a new one replaces the oldest queued
-// image. IMU and calibration messages are never dropped.
-class Outbox {
-public:
-  void push(std::vector<uint8_t> msg, bool image) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!connected_) return;
-    if (image && images_ >= kMaxImages) {
-      auto oldest = std::find_if(queue_.begin(), queue_.end(), [](const Item &i) { return i.image; });
-      queue_.erase(oldest);
-      --images_;
-      ++dropped_;
-    }
-    images_ += image;
-    queue_.push_back({std::move(msg), image});
-    cv_.notify_one();
-  }
-  void set_connected(bool connected) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    connected_ = connected;
-    queue_.clear();
-    images_ = 0;
-  }
-  bool pop(std::vector<uint8_t> &msg) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    cv_.wait_for(lock, std::chrono::milliseconds(100), [&] { return !queue_.empty(); });
-    if (queue_.empty()) return false;
-    images_ -= queue_.front().image;
-    msg = std::move(queue_.front().bytes);
-    queue_.pop_front();
-    return true;
-  }
-  uint64_t take_dropped() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    uint64_t d = dropped_;
-    dropped_ = 0;
-    return d;
-  }
-
-private:
-  struct Item {
-    std::vector<uint8_t> bytes;
-    bool image;
-  };
-  static constexpr size_t kMaxImages = 4;  // ~2 frames per stream of slack
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  std::deque<Item> queue_;
-  size_t images_ = 0;
-  uint64_t dropped_ = 0;
-  bool connected_ = false;
-};
+using zstudio::Outbox;
 
 // Pairs the motion frames into IMU records (imu_merge.h) for the outbox.
 class ImuCombiner {
@@ -1028,7 +980,8 @@ private:
     return p.stream_type() == RS2_STREAM_COLOR ? RGB : p.stream_index() == 1 ? LEFT_IR : RIGHT_IR;
   }
 
-  void on_video(const rs2::video_frame &f) {
+  // frame_set: shared by the images librealsense delivered together (0: none).
+  void on_video(const rs2::video_frame &f, uint32_t frame_set) {
     Stream stream = stream_of(f.get_profile());
     const bool rgb = stream == RGB;
     double stamp = f.get_timestamp() * 1e-3;
@@ -1063,14 +1016,22 @@ private:
         std::memcpy(pixels.data() + static_cast<size_t>(row) * w * c, src + row * stride, w * c);
     }
     uint32_t head[4] = {w, h, c, static_cast<uint32_t>(std::lround(exposure_s * 1e6))};
-    outbox_.push(message(IMAGE, stream, flags, stamp, head, sizeof(head), pixels.data(), pixels.size()), true);
+    outbox_.push(message(IMAGE, stream, flags, stamp, head, sizeof(head), pixels.data(), pixels.size(), frame_set), true,
+                 frame_set);
     ++frames_;
+  }
+
+  // A new frame-set number (never 0): the images of one set are kept or dropped together.
+  uint32_t next_frame_set() {
+    uint32_t id = ++frame_sets_;
+    return id != 0 ? id : ++frame_sets_;
   }
 
   void on_frame(const rs2::frame &frame) {
     if (auto set = frame.as<rs2::frameset>()) {
+      const uint32_t id = next_frame_set();
       for (auto &&f : set)
-        if (auto v = f.as<rs2::video_frame>()) on_video(v);
+        if (auto v = f.as<rs2::video_frame>()) on_video(v, id);
     } else if (auto m = frame.as<rs2::motion_frame>()) {
       double t = m.get_timestamp() * 1e-3;
       if (m.get_profile().stream_type() == RS2_STREAM_GYRO) {
@@ -1080,7 +1041,7 @@ private:
         imu_.accel(t, m.get_motion_data());
       }
     } else if (auto v = frame.as<rs2::video_frame>()) {
-      on_video(v);
+      on_video(v, next_frame_set());
     }
   }
 
@@ -1094,6 +1055,7 @@ private:
   bool streaming_ = false;
   ImuCombiner imu_{outbox_};
   std::unique_ptr<zstudio::Rectifier> rectifier_;
+  std::atomic<uint32_t> frame_sets_{0};
   std::unique_ptr<RgbBrightness> brightness_;
   std::vector<std::vector<uint8_t>> calibration_;
   std::string hello_;

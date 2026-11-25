@@ -101,6 +101,10 @@ if (BUILD_TESTING)
     add_executable(zstudio_imu_merge_test d455_bridge/tests/imu_merge_test.cpp)
     target_compile_features(zstudio_imu_merge_test PRIVATE cxx_std_14)
     add_test(NAME zstudio_d455_imu_merge COMMAND zstudio_imu_merge_test)
+    # The D455 bridge's send queue: a slow client gets whole frame sets from every stream.
+    add_executable(zstudio_outbox_test d455_bridge/tests/outbox_test.cpp)
+    target_compile_features(zstudio_outbox_test PRIVATE cxx_std_14)
+    add_test(NAME zstudio_d455_outbox COMMAND zstudio_outbox_test)
     add_test(NAME zstudio_contracts COMMAND ${Python3_EXECUTABLE} -m unittest discover
         -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_*.py")
     set_tests_properties(zstudio_contracts PROPERTIES

@@ -256,6 +256,39 @@ class Subscriptions(unittest.TestCase):
         self.assertEqual(images, [3.0, 4.0])
         self.assertEqual(sub.dropped_images, 3)
 
+    def test_a_slow_consumer_gets_whole_stereo_pairs_from_both_cameras(self):
+        """Evicting single images starved one IR camera and split pairs; whole frame sets go."""
+        sub = d455.Subscription(max_images=4)
+        image = lambda stream, k: d455.Image(stream, k / 30.0, 0, np.zeros((2, 2), np.uint8), 0.0, k)
+        got = []
+        for k in range(1, 301):
+            for stream in (0, 1, 2):  # left IR, right IR, RGB of one instant
+                sub.put(image(stream, k))
+            for _ in range(2):  # the consumer takes two of every three images
+                try:
+                    got.append(sub.get_nowait())
+                except Exception:
+                    break
+        while True:
+            try:
+                got.append(sub.get_nowait())
+            except Exception:
+                break
+        per_camera = {s: sum(1 for r in got if r.stream == s) for s in (0, 1, 2)}
+        self.assertEqual(per_camera[0], per_camera[1], per_camera)
+        self.assertEqual(per_camera[1], per_camera[2], per_camera)
+        self.assertGreater(per_camera[0], 190)
+        sets = {}
+        for r in got:
+            sets.setdefault(r.frame_set, set()).add(r.stream)
+        self.assertTrue(all(len(s) == 3 for s in sets.values()), "a frame set arrived incomplete")
+
+    def test_the_bridge_header_carries_the_frame_set(self):
+        payload = struct.pack("<4I", 2, 2, 1, 0) + bytes(4)
+        record = d455.decode(d455.IMAGE, 1, 0, 5.0, payload, 77)
+        self.assertEqual((record.stream, record.frame_set), (1, 77))
+        self.assertEqual(d455.decode(d455.IMAGE, 1, 0, 5.0, payload).frame_set, 0, "an older bridge sends 0")
+
     def test_imu_rows_stay_strictly_increasing(self):
         log = d455.LiveLog([(2, "RGB")], imu=True)
         for t in (10.0, 10.0025, 10.001, 10.0025, 10.005):

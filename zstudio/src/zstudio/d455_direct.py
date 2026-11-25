@@ -14,7 +14,9 @@ streams over loopback TCP and zstudio connects as the normal user:
 
 Wire format (little-endian), one record per message::
 
-    header  "ZD45", u8 type, u8 stream, u16 flags, u32 payload bytes, u32 0, f64 stamp [s]
+    header  "ZD45", u8 type, u8 stream, u16 flags, u32 payload bytes, u32 frame set, f64 stamp [s]
+            (frame set, IMAGE: shared by the images captured together, e.g. the left and right IR
+            of one instant; 0 none. Queues drop whole sets, never half a stereo pair.)
     0 HELLO  UTF-8 JSON: the device, the settings in use, what it "offers", and
              "config_error" when a CONFIG request could not be applied
     1 IMAGE  u32 width, height, channels, exposure [us] (0 unknown); pixels (mono8/rgb8)
@@ -122,6 +124,7 @@ class Image:
     flags: int
     pixels: np.ndarray  # (h, w) mono8 or (h, w, 3) rgb8
     exposure_s: float = 0.0  # 0: unknown (auto-exposure)
+    frame_set: int = 0  # shared by the images captured together (0: none)
 
     @property
     def exposure_centered(self):
@@ -152,7 +155,7 @@ class Extrinsics:
     t: np.ndarray
 
 
-def decode(kind, stream, flags, stamp, payload):
+def decode(kind, stream, flags, stamp, payload, frame_set=0):
     """One wire record -> Hello | Image | Info | Imu | Extrinsics (None: unknown type)."""
     if kind == HELLO:
         return Hello(json.loads(payload.decode("utf-8")))
@@ -162,7 +165,7 @@ def decode(kind, stream, flags, stamp, payload):
         if channels not in (1, 3) or pixels.size != width * height * channels:
             raise ValueError("malformed image from the D455 bridge")
         shape = (height, width) if channels == 1 else (height, width, 3)
-        return Image(stream, stamp, flags, pixels.reshape(shape), exposure_us * 1e-6)
+        return Image(stream, stamp, flags, pixels.reshape(shape), exposure_us * 1e-6, frame_set)
     if kind == INFO:
         width, height, _model, _ = struct.unpack_from("<4I", payload)
         values = struct.unpack_from("<9d", payload, 16)
@@ -222,14 +225,14 @@ class BridgeConnection:
         while True:
             if not self._fill(HEADER.size, interrupted):
                 return
-            magic, kind, stream, flags, length, _, stamp = HEADER.unpack_from(self._buffer)
+            magic, kind, stream, flags, length, frame_set, stamp = HEADER.unpack_from(self._buffer)
             if magic != MAGIC or length > MAX_PAYLOAD:
                 raise ValueError("unexpected data on the D455 bridge port")
             if not self._fill(HEADER.size + length, interrupted):
                 return
             payload = bytes(self._buffer[HEADER.size : HEADER.size + length])
             del self._buffer[: HEADER.size + length]
-            record = decode(kind, stream, flags, stamp, payload)
+            record = decode(kind, stream, flags, stamp, payload, frame_set)
             if record is not None:
                 yield record
 
@@ -252,9 +255,13 @@ class Subscription:
     """Records for one consumer, in arrival order.
 
     With ``max_images`` the queue never holds more than that many images: a new
-    image evicts the oldest queued one (counted in ``dropped_images``), so a
-    consumer slower than real time sees the newest frames at bounded latency
-    and memory. IMU samples are never dropped.
+    image evicts the oldest queued frame set (every image captured with it, e.g.
+    both IR of a stereo pair; an image without a set goes alone), counted in
+    ``dropped_images``. A consumer slower than real time thus sees the newest
+    frames at bounded latency and memory, from every camera, with stereo pairs
+    whole: evicting single images would starve whichever camera comes first in
+    each burst and split pairs. A set the consumer has started is not evicted.
+    IMU samples are never dropped.
     """
 
     def __init__(self, max_images=None):
@@ -262,21 +269,33 @@ class Subscription:
         self.dropped_images = 0
         self._items = deque()
         self._images = 0
+        self._started = 0  # frame set of the last image taken: its partners must follow
         self._cond = threading.Condition()
 
     def put(self, record):
         with self._cond:
             if isinstance(record, Image):
-                if self.max_images is not None and self._images >= self.max_images:
-                    for i, item in enumerate(self._items):
-                        if isinstance(item, Image):
-                            del self._items[i]
-                            break
-                    self._images -= 1
-                    self.dropped_images += 1
+                if self.max_images is not None:
+                    while self._images >= self.max_images and self._evict(record.frame_set):
+                        pass
                 self._images += 1
             self._items.append(record)
             self._cond.notify()
+
+    def _evict(self, adding):
+        """Drops the oldest frame set other than ``adding`` and the started one; False if none."""
+        for item in self._items:
+            if not isinstance(item, Image):
+                continue
+            group = item.frame_set
+            if group and group in (adding, self._started):
+                continue
+            victims = [i for i in self._items if isinstance(i, Image) and (i is item or (group and i.frame_set == group))]
+            self._items = deque(i for i in self._items if not any(i is v for v in victims))
+            self._images -= len(victims)
+            self.dropped_images += len(victims)
+            return True
+        return False
 
     def get(self, timeout=None):
         """Next record; raises ``queue.Empty`` after ``timeout`` seconds."""
@@ -295,6 +314,7 @@ class Subscription:
         record = self._items.popleft()
         if isinstance(record, Image):
             self._images -= 1
+            self._started = record.frame_set
         return record
 
 class _Growing:
