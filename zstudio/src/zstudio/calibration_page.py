@@ -6,17 +6,27 @@ used for a single VOXL camera), a recorded session file, or a live D455 (the
 engine tracks and calibrates while the camera moves, guiding the motion). A readiness list
 shows what is missing before anything runs; the run panel follows the engine's
 own stages and output.
+
+The choices on the page are a calibrator profile (ov_zcalib.yaml, the file the
+VOXL server reads): what may be estimated (IMU intrinsics, Tg), what the solve
+starts from, the weights and the live collection targets. Every run writes it
+beside its results and hands it to the engine; a device's own file can be
+loaded and saved under Advanced.
 """
 
+import json
 import os
 import time
 from pathlib import Path
 
 import numpy as np
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QLocale, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QDoubleValidator
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -30,6 +40,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from . import calibprofile
 from .engine import find_executable
 from .widgets import (
     AMBER,
@@ -68,6 +79,58 @@ SOURCES = (
     ("Session file", "session", "Solve a recorded zcalib session (.bin) again."),
     ("Live D455", "live", "Calibrate while you move the camera; zstudio says which motion it needs."),
 )
+# The calibrator profile's base for each solver choice; Inherit keeps the recording's.
+PROFILE_BASES = {"library": "library", "voxl": "bench", "flight": "flight", "record": None}
+# Starting values (the profile's seed policy) and what each source starts from by default.
+# A session file replays faithfully by keeping its recorded starting values.
+SEEDS = (
+    ("seed_extrinsic_rotation", "Camera-IMU rotation"),
+    ("seed_extrinsic_position", "Camera-IMU translation"),
+    ("seed_time_offset", "Time offset"),
+    ("seed_imu_intrinsics", "IMU intrinsics"),
+    ("seed_tg", "Gyro g-sensitivity (Tg)"),
+)
+SEED_DEFAULTS = {
+    "live": {"seed_extrinsic_rotation": True, "seed_extrinsic_position": True},
+    "log": {},
+    "session": {key: True for key, _ in SEEDS},
+}
+TG_CEILING = 1.2e-4  # the engine's Tg precision ceiling, (rad/s)/(m/s^2) (SessionConfig)
+
+
+def _choice(text, hint=""):
+    """A checkbox with its explanation under it; ``.check`` and ``.hint``."""
+    host = QWidget()
+    box = QVBoxLayout(host)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(1)
+    check = QCheckBox(text)
+    box.addWidget(check)
+    note = label(hint, 9, MUTED)
+    note.setWordWrap(True)
+    note.setContentsMargins(24, 0, 0, 0)  # aligned with the checkbox text
+    note.setVisible(bool(hint))
+    box.addWidget(note)
+    host.check, host.hint = check, note
+    return host
+
+
+def _set_hint(choice, text):
+    choice.hint.setText(text)
+    choice.hint.setVisible(bool(text))
+
+
+def _spin(low, high, value, decimals=1, suffix="", special=""):
+    spin = QDoubleSpinBox()
+    spin.setRange(low, high)
+    spin.setDecimals(decimals)
+    spin.setValue(value)
+    if suffix:
+        spin.setSuffix(suffix)
+    if special:
+        spin.setSpecialValueText(special)  # shown at the minimum
+    spin.setMaximumWidth(200)
+    return spin
 
 
 # What to do with the camera while a live session is in each runner state.
@@ -107,6 +170,14 @@ class CalibrationPage(QWidget):
         self.camera_boxes = []
         self.readouts = {}
         self.started = None
+        self.seed_choices = {
+            source: {**{key: False for key, _ in SEEDS}, **SEED_DEFAULTS[source], **saved}
+            for source in SEED_DEFAULTS
+            for saved in [self._stored_json(f"calib/seeds/{source}", {})]
+        }
+        self.seed_source = None
+        self.extra_profile = self._stored_json("calib/extra", {})  # loaded keys the page does not show
+        self.extra_source = str(preferences.value("calib/extra_source", "") or "")
         layout = QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setHorizontalSpacing(16)
@@ -165,20 +236,35 @@ class CalibrationPage(QWidget):
         self.live_stop_ready = QCheckBox("Finish by itself when enough information is collected")
         self.live_stop_ready.setChecked(True)
         live_layout.addWidget(self.live_stop_ready)
-        self.live_seed = QCheckBox("Start from the D455 factory extrinsics (time offset stays blind)")
-        self.live_seed.setChecked(True)
-        live_layout.addWidget(self.live_seed)
         data.box.addWidget(self.live_box)
         form.addWidget(data)
 
         # 2 · What to estimate ------------------------------------------------
         solve = section(
             "What to estimate",
-            "The camera-IMU transform and time offset always; camera intrinsics as chosen.",
+            "The camera-IMU rotation, translation and time offset always; the rest as chosen here.",
         )
         self.intrinsics = OptionCards(INTRINSICS)
         self.intrinsics.set_value(1)
         solve.box.addWidget(field("Camera intrinsics", self.intrinsics))
+        self.imu_estimate = _choice(
+            "Scale and axis misalignment",
+            "Gyroscope and accelerometer intrinsics, kept only when the data certifies them.",
+        )
+        self.tg_estimate = _choice(
+            "Gyro g-sensitivity (Tg)",
+            "How much linear acceleration leaks into the gyro. Needs strong, varied "
+            "acceleration; turn it off for a short session.",
+        )
+        self.imu_estimate.check.setChecked(self._stored_bool("calib/estimate_imu", True))
+        self.tg_estimate.check.setChecked(self._stored_bool("calib/estimate_tg", True))
+        for choice in (self.imu_estimate, self.tg_estimate):
+            choice.check.toggled.connect(lambda *_: self._refresh())
+        imu_choices = QVBoxLayout()
+        imu_choices.setSpacing(6)
+        imu_choices.addWidget(self.imu_estimate)
+        imu_choices.addWidget(self.tg_estimate)
+        solve.box.addWidget(field("IMU", imu_choices))
         self.profile = OptionCards(PROFILES, columns=2)
         self.profile.set_value("record")
         self.profile_field = field("Solver profile", self.profile)
@@ -225,11 +311,97 @@ class CalibrationPage(QWidget):
         )
         self.binary.setPlaceholderText("ov_zcalibrate")
         adv.addRow("Engine", row(self.binary, button("Choose…", self._choose_binary)))
+
+        # calibrator profile settings (ov_zcalib.yaml) beyond the choices above
+        adv.addRow(label("Calibration weights and targets", 9.5, TEXT, True))
+        self.custom_weights = QCheckBox("Set the calibration weights")
+        self.custom_weights.setToolTip(
+            "Off: the D455's own densities for a live D455, the recording's own weights otherwise"
+        )
+        self.custom_weights.setChecked(self._stored_bool("calib/custom_weights", False))
+        self.custom_weights.toggled.connect(lambda *_: self._refresh())
+        adv.addRow("", self.custom_weights)
+        from .d455_direct import IMU_NOISE
+
+        stored = self._stored_json("calib/weights", {})
+        defaults = dict(zip(calibprofile.NOISE_KEYS, IMU_NOISE), camera_pixel_sigma=1.0)
+        self.weight_edits = {}
+        for key, title in (
+            ("gyroscope_noise_density", "Gyro white noise (rad/s/√Hz)"),
+            ("gyroscope_random_walk", "Gyro bias walk (rad/s²/√Hz)"),
+            ("accelerometer_noise_density", "Accel white noise (m/s²/√Hz)"),
+            ("accelerometer_random_walk", "Accel bias walk (m/s³/√Hz)"),
+            ("camera_pixel_sigma", "Pixel sigma (px)"),
+        ):
+            edit = QLineEdit(repr(float(stored.get(key, defaults[key]))))
+            validator = QDoubleValidator(0.0, 1e6, 12, edit)
+            validator.setNotation(QDoubleValidator.ScientificNotation)
+            validator.setLocale(QLocale.c())  # the profile's numbers: 1.03e-3, whatever the UI locale
+            edit.setValidator(validator)
+            edit.setMaximumWidth(200)
+            edit.textChanged.connect(lambda *_: self._refresh())
+            adv.addRow(title, edit)
+            self.weight_edits[key] = edit
+        self.gravity = _spin(8.99, 10.0, float(stored.get("gravity_mag", 8.99)), 5, " m/s²", "The session's own")
+        adv.addRow("Gravity magnitude", self.gravity)
+        # A minute of motion for a handheld session (the engine's 40 s suits VOXL flights).
+        self.collect_budget = _spin(5.0, 3600.0, float(stored.get("collect_budget_s", 60.0)), 0, " s")
+        self.collect_budget.setToolTip("A live session stops collecting after this long, ready or not")
+        adv.addRow("Longest live collection", self.collect_budget)
+        self.collect_target = _spin(0.0, 1e4, float(stored.get("collect_min_eig", 5.0)), 1, "", "Off")
+        self.collect_target.setToolTip(
+            "Finish early once the weakest direction is this well determined (and Tg is precise, when estimated)"
+        )
+        adv.addRow("Information target", self.collect_target)
+        self.track_rate = _spin(0.0, 120.0, float(stored.get("track_rate_hz", 30.0)), 0, " Hz", "Every frame")
+        adv.addRow("Tracking rate (live)", self.track_rate)
+        self.tg_ceiling = QDoubleSpinBox()
+        self.tg_ceiling.setRange(0.0, 0.01)
+        self.tg_ceiling.setDecimals(6)
+        self.tg_ceiling.setSingleStep(0.00001)
+        self.tg_ceiling.setSpecialValueText(f"Engine default ({TG_CEILING:g})")
+        self.tg_ceiling.setValue(float(stored.get("tg_max_sigma", 0.0)))
+        self.tg_ceiling.setMaximumWidth(200)
+        self.tg_ceiling.setToolTip("Tg commits only when its 1σ is below this, in (rad/s)/(m/s²)")
+        adv.addRow("Tg precision ceiling", self.tg_ceiling)
+        self.profile_note = label("", 9, MUTED)
+        self.profile_note.setWordWrap(True)
+        adv.addRow(
+            "Calibrator profile",
+            row(
+                button("Load…", self._load_profile),
+                button("Save as…", self._save_profile),
+                button("Preview", self._preview_profile),
+                None,
+            ),
+        )
+        adv.addRow("", self.profile_note)
+        for spin in (self.gravity, self.collect_budget, self.collect_target, self.track_rate, self.tg_ceiling):
+            spin.valueChanged.connect(lambda *_: self._refresh())
         self.advanced_section.body.addWidget(self.advanced)
         solve.box.addWidget(self.advanced_section)
         form.addWidget(solve)
 
-        # 3 · Output -----------------------------------------------------------
+        # 3 · Start from --------------------------------------------------------
+        start = section(
+            "Start from",
+            "Values the solve starts from. Anything not given here is earned from the data.",
+        )
+        self.seed_boxes = {}
+        camera_seeds, imu_seeds = QVBoxLayout(), QVBoxLayout()
+        for layout_ in (camera_seeds, imu_seeds):
+            layout_.setSpacing(6)
+        for key, text in SEEDS:
+            choice = _choice(text)
+            choice.check.toggled.connect(lambda checked, key=key: self._seed_toggled(key, checked))
+            self.seed_boxes[key] = choice
+            (imu_seeds if key in ("seed_imu_intrinsics", "seed_tg") else camera_seeds).addWidget(choice)
+        start.box.addWidget(field("Camera", camera_seeds))
+        start.box.addWidget(field("IMU", imu_seeds))
+        self.start_section = start
+        form.addWidget(start)
+
+        # 4 · Output -----------------------------------------------------------
         output = section("Output", "Where the calibration YAML and its report are written.")
         self.output_dir = QLineEdit(
             preferences.value("output_dir", str(Path.home() / "ov_zcalib_sessions"))
@@ -306,6 +478,217 @@ class CalibrationPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         host.setLayout(layout)
         return host
+
+    def _stored_bool(self, key, default):
+        value = self.preferences.value(key, default)
+        return value if isinstance(value, bool) else str(value).lower() in ("true", "1")
+
+    def _stored_json(self, key, default):
+        try:
+            value = json.loads(str(self.preferences.value(key, "") or ""))
+        except ValueError:
+            return default
+        return value if isinstance(value, type(default)) else default
+
+    # -- calibrator profile -------------------------------------------------------
+    def _seed_sources(self):
+        """Per starting value: (available, where it comes from) for the current source."""
+        source = self.source.value()
+        if source == "session":
+            recorded = "The session's recorded starting value."
+            return {key: (True, recorded) for key, _ in SEEDS}
+        no_imu = (False, "This source carries no IMU chain: the solve starts from identity.")
+        no_tg = (False, "Starts from zero, like the IMU chain.")
+        if source == "live":
+            factory = (
+                (True, "The D455 factory calibration.")
+                if self.live_extrinsics() is not None
+                else (False, "The D455 has not reported its factory calibration yet.")
+            )
+            return {
+                "seed_extrinsic_rotation": factory,
+                "seed_extrinsic_position": factory,
+                "seed_time_offset": (False, "The D455 reports no time offset; it is earned from zero."),
+                "seed_imu_intrinsics": (False, "librealsense already corrects the D455's IMU: identity."),
+                "seed_tg": no_tg,
+            }
+        transforms = self.log_extrinsics() is not None
+        rig = (
+            (True, "The log's camera-IMU transform (first camera).")
+            if transforms
+            else (False, "This log has no camera-IMU transform to start from.")
+        )
+        return {
+            "seed_extrinsic_rotation": rig,
+            "seed_extrinsic_position": rig,
+            "seed_time_offset": (False, "Logs carry no time offset; it is earned from zero."),
+            "seed_imu_intrinsics": no_imu,
+            "seed_tg": no_tg,
+        }
+
+    def live_extrinsics(self):
+        """(q_ItoC, p_IinC) of the live D455's camera from its factory calibration, or None."""
+        live = self.live_log
+        if live is None or not live.cameras or not live.imus:
+            return None
+        from .logsession import camera_extrinsics
+
+        try:
+            return camera_extrinsics(live, live.imus[0], live.cameras[0])
+        except Exception:
+            return None
+
+    def log_extrinsics(self):
+        """(q_ItoC, p_IinC) of the first chosen camera from the open log, or None."""
+        cams, imu = self.chosen_cameras(), self.chosen_imu()
+        if self.log is None or not cams or imu is None:
+            return None
+        from .logsession import camera_extrinsics
+
+        try:
+            return camera_extrinsics(self.log, imu, cams[0])
+        except Exception:
+            return None
+
+    def _seed_toggled(self, key, checked):
+        if getattr(self, "_seeding", False) or self.seed_source is None:
+            return
+        self.seed_choices[self.seed_source][key] = bool(checked)
+        self._refresh()
+
+    def _show_seeds(self):
+        source = self.source.value()
+        if source == "session" and self.seed_source not in (None, "session"):
+            self.profile.set_value("record")  # replay faithfully: its recorded shape and starting values
+        self.seed_source = source
+        self._seeding = True
+        try:
+            for key, (available, where) in self._seed_sources().items():
+                choice = self.seed_boxes[key]
+                choice.check.setEnabled(available)
+                choice.check.setChecked(available and self.seed_choices[source].get(key, False))
+                _set_hint(choice, where)
+        finally:
+            self._seeding = False
+
+    def calib_profile(self):
+        """The calibrator profile (ov_zcalib.yaml keys) these choices describe."""
+        source = self.source.value()
+        profile = dict(self.extra_profile)  # keys from a loaded file the page does not show
+        base = "library" if source == "live" else PROFILE_BASES.get(self.profile.value())
+        if base:
+            profile["profile"] = base
+        else:
+            profile.pop("profile", None)  # Inherit: the session keeps its recorded shape
+        imu = self.imu_estimate.check.isChecked()
+        profile["estimate_cam_intrinsics"] = int(self.intrinsics.value())
+        profile["estimate_imu_intrinsics"] = imu
+        profile["estimate_tg"] = imu and self.tg_estimate.check.isChecked()
+        for key, choice in self.seed_boxes.items():
+            profile[key] = choice.check.isEnabled() and choice.check.isChecked()
+        profile["solve_budget_s"] = float(self.budget.value())
+        profile["num_threads"] = int(self.threads.value())
+        if self.custom_weights.isChecked():
+            for key, edit in self.weight_edits.items():
+                try:
+                    profile[key] = float(edit.text())
+                except ValueError:
+                    profile[key] = float("nan")  # reported as a problem, never written
+        elif source == "live":
+            from .d455_direct import IMU_NOISE
+
+            profile.update(zip(calibprofile.NOISE_KEYS, IMU_NOISE))
+        if self.gravity.value() > self.gravity.minimum():
+            profile["gravity_mag"] = float(self.gravity.value())
+        if source == "live":
+            profile["collect_budget_s"] = float(self.collect_budget.value())
+            profile["collect_min_eig"] = float(self.collect_target.value())
+            profile["track_rate_hz"] = float(self.track_rate.value())
+        if self.tg_ceiling.value() > 0.0:
+            profile["tg_max_sigma"] = float(self.tg_ceiling.value())
+        return profile
+
+    def _load_profile(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load a calibrator profile", str(Path.home()), "ov_zcalib profile (*.yaml *.yml)"
+        )
+        if path:
+            self.load_profile(path)
+
+    def load_profile(self, path):
+        """Adopt a device's ov_zcalib.yaml: the page shows what it can, keeps the rest."""
+        try:
+            profile, notes = calibprofile.load(path)
+        except Exception as error:
+            self.profile_note.setText(f"Could not read {Path(path).name}: {error}")
+            return
+        base = profile.pop("profile", None)
+        if base:
+            self.profile.set_value({v: k for k, v in PROFILE_BASES.items() if v}.get(base, "library"))
+        if "estimate_cam_intrinsics" in profile:
+            self.intrinsics.set_value(int(profile.pop("estimate_cam_intrinsics")))
+        if "estimate_imu_intrinsics" in profile:
+            self.imu_estimate.check.setChecked(bool(profile.pop("estimate_imu_intrinsics")))
+        if "estimate_tg" in profile:
+            self.tg_estimate.check.setChecked(bool(profile.pop("estimate_tg")))
+        for source in self.seed_choices:
+            for key, _ in SEEDS:
+                if key in profile:
+                    self.seed_choices[source][key] = bool(profile[key])
+        for key, _ in SEEDS:
+            profile.pop(key, None)
+        if "solve_budget_s" in profile:
+            self.budget.setValue(float(profile.pop("solve_budget_s")))
+        if "num_threads" in profile:
+            self.threads.setValue(int(profile.pop("num_threads")))
+        weights = [key for key in self.weight_edits if key in profile]
+        if weights:
+            self.custom_weights.setChecked(True)
+            for key in weights:
+                self.weight_edits[key].setText(repr(float(profile.pop(key))))
+        for key, spin in (
+            ("gravity_mag", self.gravity),
+            ("collect_budget_s", self.collect_budget),
+            ("collect_min_eig", self.collect_target),
+            ("track_rate_hz", self.track_rate),
+            ("tg_max_sigma", self.tg_ceiling),
+        ):
+            if key in profile:
+                spin.setValue(float(profile.pop(key)) or spin.minimum())
+        self.extra_profile, self.extra_source = profile, Path(path).name
+        self._show_seeds()
+        self._refresh()
+        if notes:
+            self.profile_note.setText(self.profile_note.text() + " Skipped: " + "; ".join(notes))
+
+    def _save_profile(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the calibrator profile", str(Path.home() / "ov_zcalib.yaml"), "ov_zcalib profile (*.yaml)"
+        )
+        if path:
+            try:
+                calibprofile.save(self.calib_profile(), path)
+                self.profile_note.setText(f"Saved {Path(path).name}.")
+            except (OSError, ValueError) as error:
+                self.profile_note.setText(f"Not saved: {error}")
+
+    def _preview_profile(self):
+        try:
+            text = calibprofile.render(self.calib_profile())
+        except ValueError as error:
+            text = f"# This profile cannot be written yet: {error}\n"
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Calibrator profile (ov_zcalib.yaml)")
+        dialog.resize(640, 560)
+        box = QVBoxLayout(dialog)
+        view = QPlainTextEdit(text)
+        view.setReadOnly(True)
+        view.setFont(font(9, mono=True))
+        box.addWidget(view)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        dialog.exec_()
 
     # -- data ---------------------------------------------------------------------
     def set_log(self, log, inspection=None):
@@ -407,6 +790,29 @@ class CalibrationPage(QWidget):
                 if self.log is not None and self.log.kind == "voxl"
                 else "library"
             )
+        self._show_seeds()
+        imu = self.imu_estimate.check.isChecked()
+        self.tg_estimate.check.setEnabled(imu)
+        _set_hint(
+            self.tg_estimate,
+            "How much linear acceleration leaks into the gyro. Needs strong, varied "
+            "acceleration; turn it off for a short session."
+            if imu
+            else "Needs the IMU intrinsics estimated; Tg stays at its starting value.",
+        )
+        for edit in self.weight_edits.values():
+            edit.setEnabled(self.custom_weights.isChecked())
+        live_only = source == "live"
+        for spin in (self.collect_budget, self.collect_target, self.track_rate):
+            spin.setEnabled(live_only)
+        extra = sorted(self.extra_profile)
+        self.profile_note.setText(
+            f"From {self.extra_source}: {len(extra)} more setting{'s' if len(extra) != 1 else ''} kept as is "
+            f"({', '.join(extra[:4])}{'…' if len(extra) > 4 else ''})."
+            if extra
+            else "These choices are the calibrator profile (ov_zcalib.yaml, as the VOXL server reads it); "
+            "every run writes it beside its results."
+        )
         cams = self.chosen_cameras()
         single_voxl = (
             self.log is not None and self.log.kind == "voxl" and len(cams) == 1
@@ -526,6 +932,19 @@ class CalibrationPage(QWidget):
             self.checks.addWidget(
                 _check(ok, Path(path).name if ok else "Choose a session file")
             )
+        wrong = calibprofile.problems(self.calib_profile())
+        if wrong:
+            ready = False
+            self.checks.addWidget(_check(False, "Calibrator profile: " + wrong[0]))
+        elif source == "live" and self.tg_estimate.check.isEnabled() and self.tg_estimate.check.isChecked():
+            self.checks.addWidget(
+                _check(
+                    False,
+                    "Tg is estimated: the session finishes early only once Tg is precise "
+                    "(needs strong, varied acceleration)",
+                    hint=True,
+                )
+            )
         engine = self.binary.text().strip() or find_executable("ov_zcalibrate")
         engine_ok = bool(engine) and Path(engine).is_file()
         ready &= engine_ok
@@ -581,6 +1000,11 @@ class CalibrationPage(QWidget):
             "features": int(self.features.value()),
             "voxl_ingest": bool(self.voxl_ingest.isChecked()),
         }
+        profile = self.calib_profile()
+        wrong = calibprofile.problems(profile)
+        if wrong:
+            raise ValueError("Calibrator profile: " + wrong[0])
+        out["calib_profile"] = profile
         if source == "session":
             path = Path(self.session_edit.text().strip()).expanduser()
             if not path.is_file():
@@ -596,7 +1020,7 @@ class CalibrationPage(QWidget):
                 cameras=list(live.cameras),
                 imu=live.imus[0],
                 stop_when_ready=self.live_stop_ready.isChecked(),
-                seed_factory=self.live_seed.isChecked(),
+                seed=self._extrinsic_seed(self.live_extrinsics(), profile),
             )
             return out
         cams, imu = self.chosen_cameras(), self.chosen_imu()
@@ -619,12 +1043,44 @@ class CalibrationPage(QWidget):
             imu=imu,
             settings=settings,
             readout_s=settings[cams[0].name].readout_s,
+            seed=self._extrinsic_seed(self.log_extrinsics(), profile),
         )
         return out
+
+    @staticmethod
+    def _extrinsic_seed(extrinsics, profile):
+        """The (q, p) camera-0 starting values the profile asks for, as explicit engine seeds."""
+        if extrinsics is None:
+            return None
+        q, p = extrinsics
+        q = q if profile.get("seed_extrinsic_rotation") else None
+        p = p if profile.get("seed_extrinsic_position") else None
+        return None if q is None and p is None else (q, p)
 
     def remember(self):
         self.preferences.setValue("binary", self.binary.text().strip())
         self.preferences.setValue("output_dir", self.output_dir.text().strip())
+        for source, choices in self.seed_choices.items():
+            self.preferences.setValue(f"calib/seeds/{source}", json.dumps(choices))
+        self.preferences.setValue("calib/estimate_imu", self.imu_estimate.check.isChecked())
+        self.preferences.setValue("calib/estimate_tg", self.tg_estimate.check.isChecked())
+        self.preferences.setValue("calib/custom_weights", self.custom_weights.isChecked())
+        weights = {}
+        for key, edit in self.weight_edits.items():
+            try:
+                weights[key] = float(edit.text())
+            except ValueError:
+                pass
+        weights.update(
+            gravity_mag=self.gravity.value(),
+            collect_budget_s=self.collect_budget.value(),
+            collect_min_eig=self.collect_target.value(),
+            track_rate_hz=self.track_rate.value(),
+            tg_max_sigma=self.tg_ceiling.value(),
+        )
+        self.preferences.setValue("calib/weights", json.dumps(weights))
+        self.preferences.setValue("calib/extra", json.dumps(self.extra_profile))
+        self.preferences.setValue("calib/extra_source", self.extra_source)
 
     # -- run state ------------------------------------------------------------------
     def set_running(self, running):
@@ -647,6 +1103,9 @@ class CalibrationPage(QWidget):
             self.advanced,
             self.profile,
             self.intrinsics,
+            self.imu_estimate,
+            self.tg_estimate,
+            self.start_section,
             self.budget,
             self.output_dir,
         ):

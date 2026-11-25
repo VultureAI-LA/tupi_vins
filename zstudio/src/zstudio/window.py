@@ -1938,6 +1938,22 @@ class StudioWindow(QMainWindow):
         except OSError as error:
             self.notify(f"Cannot create {directory}: {error}", True)
             return
+        # The calibrator profile travels with the results: the session replays under it.
+        from . import calibprofile
+
+        source_text = {
+            "live": "live D455",
+            "session": f"session {Path(str(cfg.get('session_path', ''))).name}",
+        }.get(cfg["source"], f"log {getattr(self.log_source, 'name', '')}")
+        try:
+            cfg["config"] = calibprofile.save(
+                cfg["calib_profile"],
+                directory / f"calibration_{stamp}.ov_zcalib.yaml",
+                note=f"Calibration of {source_text}.",
+            )
+        except (OSError, ValueError) as error:
+            self.notify(f"Cannot write the calibrator profile: {error}", True)
+            return
         self.calibration_page.remember()
         self.pending_report, self.pending_yaml = str(report), str(output)
         self._cancelled = False
@@ -2009,27 +2025,21 @@ class StudioWindow(QMainWindow):
 
     def _start_live_calibration(self, cfg, directory, stamp, output, report):
         """D455 (direct): track and calibrate in ov_zcalibrate as the camera moves."""
-        from .d455_direct import IMU_NOISE
         from .engine import live_calibration_command
-        from .logsession import camera_extrinsics
         from .stream import LiveCalibration
 
-        live, cameras, imu = cfg["live"], cfg["cameras"], cfg["imu"]
+        live, cameras = cfg["live"], cfg["cameras"]
         record = directory / f"d455_live_{stamp}.bin"
-        seed = camera_extrinsics(live, imu, cameras[0]) if cfg["seed_factory"] else None
         try:
             program, args = live_calibration_command(
                 cfg["binary"],
                 record,
                 output,
                 report,
-                cfg["cam_mode"],
-                cfg["budget"],
-                cfg["threads"],
-                noise=IMU_NOISE,
-                seed=seed,
+                seed=cfg["seed"],
                 stop_when_ready=cfg["stop_when_ready"],
                 features=cfg["features"],
+                config=cfg["config"],
             )
             self.live_calibration = LiveCalibration().start(
                 [program] + args, live, cameras
@@ -2107,6 +2117,8 @@ class StudioWindow(QMainWindow):
                 voxl,
                 cfg.get("readout_s", 0.0),
                 cam_pipe,
+                config=cfg.get("config"),
+                seed=cfg.get("seed") if cfg["source"] == "log" else None,
             )
         except Exception as error:
             self._calibration_done(False, str(error))

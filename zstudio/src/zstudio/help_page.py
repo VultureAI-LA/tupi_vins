@@ -88,7 +88,9 @@ HTML = """
 
 <a name="calibrate"></a><h1>Calibrate</h1>
 <p><b>Data</b>: the open log's checked cameras (tracked with TrackKLT into a session first) or a session file. A single VOXL camera can also use the engine's own VOXL ingest (Advanced). The <b>Ready to calibrate</b> list shows what is missing — intrinsics, IMU, engine — and hints about motion.</p>
-<p><b>Solve</b>: the profile (Library, VOXL bench, VOXL flight; Inherit for sessions), how much to trust the intrinsics (Fixed, Refine with priors, Full) and the time budget. The run panel follows the engine's stages: track frames, still baseline, bootstrap, collect motion windows, joint refinement, held-out verification, commit.</p>
+<p><b>What to estimate</b>: the camera-IMU rotation, translation and time offset always; camera intrinsics as chosen (Keep, Refine with priors, Full); the IMU's scale and axis misalignment; and the gyro g-sensitivity <b>Tg</b>, which needs strong, varied acceleration (turn it off for a short session). Then the solver profile (Library, VOXL bench, VOXL flight; Inherit for sessions) and the time budget.</p>
+<p><b>Start from</b>: which values the solve starts from — the D455 factory or a log's camera-IMU transform, or a session's recorded starting values; anything not given is earned from the data. The run panel follows the engine's stages: track frames, still baseline, bootstrap, collect motion windows, joint refinement, held-out verification, commit.</p>
+<p>These choices are the <b>calibrator profile</b> (<code>ov_zcalib.yaml</code>, the file the VOXL server reads): every run writes it beside its results as <code>calibration_&lt;time&gt;.ov_zcalib.yaml</code> and hands it to the engine. <b>Advanced</b> sets the calibration weights, gravity, the live collection targets and Tg's precision ceiling, and loads, saves or previews the file; a device's own profile can be loaded there.</p>
 <p class="muted">A good calibration recording starts still, then rotates slowly about all three axes with some translation and varied speed. A flight log often lacks that excitation; the engine then refuses to commit rather than report a guess.</p>
 
 <a name="results"></a><h1>Results</h1>
@@ -98,6 +100,7 @@ HTML = """
 <pre>ov_log_inspector LOG --html            # the Inspect checks, headless (exit 1 on problems)
 ov_log_inspector flight.bag --only '/cam*,/imu*' --json -
 ov_zcalibrate --replay session.bin --out cal.yaml --report-json cal.report.json
+ov_zcalibrate --replay session.bin --config calibration_….ov_zcalib.yaml --out again.yaml
 ov_zcalib_track OUT.bin &lt; stream      # frames + IMU -> session (used by the studio)
 ov_msckf_replay estimator_config.yaml   # OpenVINS on a sensor stream (used by VIO)</pre>
 

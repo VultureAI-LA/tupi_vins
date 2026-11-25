@@ -281,8 +281,9 @@ kept. The bridge's command-line options set the values it starts with.
   page shows what to do — hold still, rotate about every axis, keep moving —
   and zcalib's own excitation prompts. It finishes by itself when the
   information target is met (or press *Finish & solve*), then solves, verifies
-  and commits as usual. The factory extrinsics seed the solve; the time offset
-  starts blind. `--replay` of the recorded session reproduces the live result.
+  and commits as usual. By default the factory extrinsics seed the solve and
+  the time offset starts blind (*Start from*). `--replay` of the recorded
+  session with its `calibration_*.ov_zcalib.yaml` reproduces the live result.
 * **Recording.** *Record session* writes a standard ROS 2 bag in the
   realsense-ros layout (`/camera/camera/color/image_rect`, `camera_info`,
   `/camera/camera/imu`, `/tf_static` with the factory IMU→camera extrinsics)
@@ -433,6 +434,15 @@ a single VOXL camera can instead use the engine's own `--voxl` ingest
 frame's exposure; global-shutter sensors use a zero readout and rolling-shutter
 readouts are entered per camera. The run panel follows the engine's stages and
 output, and **Results** opens when it finishes.
+
+What the session may estimate (camera intrinsics, the IMU's scale and
+misalignment, the gyro g-sensitivity Tg) and what it starts from (factory,
+transform or recorded values versus earned from the data) are chosen on the
+page; Advanced adds the calibration weights, gravity, the live collection
+targets and Tg's precision ceiling. Together they are the calibrator profile,
+`ov_zcalib.yaml` as the VOXL server reads it: every run writes it beside its
+results and passes it to `ov_zcalibrate --config`, and a device's own file can
+be loaded, saved or previewed.
 
 Images decode on worker threads at the size they are displayed (RAW10/RAW12
 previews read only the packed high bits), and plots and the timeline redraw

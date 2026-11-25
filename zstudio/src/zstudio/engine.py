@@ -43,7 +43,16 @@ def calibration_command(
     voxl=False,
     readout_s=0.0,
     cam_pipe="tracking_front",
+    config=None,
+    seed=None,
 ):
+    """``ov_zcalibrate --replay`` (or ``--voxl``) command for a recorded input.
+
+    ``config`` is a calibrator profile (ov_zcalib.yaml, see ``calibprofile``): it then
+    carries the session shape, what is estimated, the solve budget and threads, so
+    ``cam_mode``/``budget``/``threads``/``profile`` are not passed. ``seed`` =
+    (q_ItoC JPL xyzw or None, p_IinC or None) gives camera 0's starting extrinsics.
+    """
     if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
         raise ValueError(
             "Choose the built ov_zcalibrate executable in Calibration settings."
@@ -61,14 +70,13 @@ def calibration_command(
         str(output),
         "--report-json",
         str(report),
-        "--cam-mode",
-        str(cam_mode),
-        "--solve-budget-s",
-        str(float(budget)),
-        "--threads",
-        str(threads),
     ]
-    if profile != "record":
+    if config is not None:
+        args += ["--config", str(config)]
+    else:
+        args += ["--cam-mode", str(cam_mode), "--solve-budget-s", str(float(budget)), "--threads", str(threads)]
+    args += _seed_args(seed)
+    if profile != "record" and config is None:
         if voxl:
             if profile == "flight":
                 args.append("--flight")
@@ -88,6 +96,18 @@ def calibration_command(
     return binary, args
 
 
+def _seed_args(seed):
+    if seed is None:
+        return []
+    q, p = seed
+    args = []
+    if q is not None:
+        args += ["--seed-rot", *(repr(float(v)) for v in q)]
+    if p is not None:
+        args += ["--seed-pos", *(repr(float(v)) for v in p)]
+    return args
+
+
 def live_calibration_command(
     binary,
     record,
@@ -100,13 +120,16 @@ def live_calibration_command(
     seed=None,
     stop_when_ready=True,
     features=200,
+    config=None,
 ):
     """``ov_zcalibrate --stream`` command for a live session; stdin carries the stream.
 
     ``record`` is the session file the engine writes as it tracks (replayable);
     ``noise`` = (w, wb, a, ab) calibration-weighting IMU densities; ``seed`` =
-    (q_ItoC JPL xyzw, p_IinC) seeds camera 0's extrinsics (e.g. a factory
-    calibration); the time offset always starts blind.
+    (q_ItoC JPL xyzw or None, p_IinC or None) seeds camera 0's extrinsics (e.g. a
+    factory calibration); the time offset starts blind. ``config`` is a calibrator
+    profile carrying the estimate choices, budget, threads and weights instead of
+    ``cam_mode``/``budget``/``threads``/``noise`` (which are then not passed).
     """
     if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
         raise ValueError(
@@ -124,24 +147,17 @@ def live_calibration_command(
         str(output),
         "--report-json",
         str(report),
-        "--cam-mode",
-        str(cam_mode),
-        "--solve-budget-s",
-        str(float(budget)),
-        "--threads",
-        str(threads),
-        "--features",
-        str(int(features)),
-        "--temperature-unavailable",
     ]
+    if config is not None:
+        args += ["--config", str(config)]
+    else:
+        args += ["--cam-mode", str(cam_mode), "--solve-budget-s", str(float(budget)), "--threads", str(threads)]
+    args += ["--features", str(int(features)), "--temperature-unavailable"]
     if stop_when_ready:
         args.append("--stop-when-ready")
-    if noise is not None:
+    if noise is not None and config is None:
         args += ["--noise", *(repr(float(v)) for v in noise)]
-    if seed is not None:
-        q, p = seed
-        args += ["--seed-rot", *(repr(float(v)) for v in q)]
-        args += ["--seed-pos", *(repr(float(v)) for v in p)]
+    args += _seed_args(seed)
     return binary, args
 
 

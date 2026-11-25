@@ -958,6 +958,13 @@ class LiveCalibrationWindow(unittest.TestCase):
         self.assertIsNotNone(window.report, "the report is shown")
         self.assertTrue(Path(window.pending_report).is_file())
         self.assertTrue(list(tmp.glob("d455_live_*.bin")), "the live session was recorded")
+        from zstudio import calibprofile
+
+        profiles = list(tmp.glob("calibration_*.ov_zcalib.yaml"))
+        self.assertEqual(len(profiles), 1, "the calibrator profile is written beside the results")
+        written, notes = calibprofile.load(profiles[0])
+        self.assertEqual((written["profile"], notes), ("library", []))
+        self.assertIn("--config", page.console.toPlainText())
 
 
 class Rectifier(unittest.TestCase):
