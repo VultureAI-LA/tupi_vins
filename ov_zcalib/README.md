@@ -125,6 +125,7 @@ cross-binary byte equality is not attainable under `-ffast-math`.
 ov_zcalibrate --replay session.bin --out cal.yaml \
               --solve-budget-s 60 --report-json cal.report.json
 ov_zcalibrate --voxl /path/log0001 --flight             # voxl-logger log
+ov_zcalibrate --replay session.bin --config ov_zcalib.yaml --out cal.yaml
 ov_zcalibrate --selftest                                # writeback smoke
 ```
 
@@ -139,6 +140,18 @@ ov_zcalibrate --selftest                                # writeback smoke
   and provenance atomically after replay, including aborted sessions. Report
   persistence failure is a nonzero exit, independently of the calibration
   verdict.
+- `--config <ov_zcalib.yaml>` applies the calibrator profile the device
+  server reads (`core/CalibConfigYaml.h`) to a host session: its `profile`
+  key picks the session shape (`library`, `bench` or `flight`; absent keeps
+  the input's own: a record's tag, `library` live, `bench` for `--voxl`), plus
+  the seed and estimate policies (IMU intrinsics, Tg), the calibration weights
+  and the live collection targets (`collect_min_eig` early cutover,
+  `collect_budget_s` ceiling, `track_rate_hz`). Seed policies act on the
+  input's own values: a record's seed, or nothing for a live stream or
+  `--voxl` log, where a seeded extrinsic axis needs `--seed-rot/-pos/-td`
+  and is refused without it. A replay keeps its recorded calibration weights
+  unless the file names them. Explicit flags still win; replaying a
+  `--config` session needs the same file.
 - `--flight` applies the flight profile; `--threads N` changes wall clock
   only (the result YAML is byte-identical); the seeding-study knobs
   (`--imu-seed`, `--seed-rot/-pos/-td`, `--tg`, `--noise`) let one recorded
@@ -164,6 +177,7 @@ ov_zcalibrate --selftest                                # writeback smoke
 | `zcalib_test_calib_e2e` | truth-seeded recovery + Fisher-spectrum falsifier |
 | `zcalib_test_camera_refinement` | model-specific coverage, pair freezing, exhausted deadline, Tg guidance |
 | `zcalib_test_session_e2e` | no-truth production path; world blocks selectable by argv; byte-identical replays |
+| `zcalib_test_camera_pixel_config` | calibrator profile (`ov_zcalib.yaml`): strict values, pixel weights by camera name, seed/estimate policies, host application |
 | `zcalib_test_radtan_tangent` | single-camera radtan recovery from perturbed tangential coefficients |
 | `zcalib_test_tg_e2e` | Tg earn/refuse/recovery oracle; selectable `T1`, `T1b`, `T2`, `T3` cases |
 | `zcalib_test_wald_mc` | MC calibration of the Wald thresholds; `--h1` power study |

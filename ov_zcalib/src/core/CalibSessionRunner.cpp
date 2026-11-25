@@ -2886,7 +2886,7 @@ void CalibSessionRunner::apply_seed_override(SessionSeed &seed, const SeedOverri
 }
 
 bool CalibSessionRunner::run_replay(const std::string &record_path, const SessionConfig &cfg, SessionReport &out,
-                                    const SeedOverride *seed_override) {
+                                    const SeedOverride *seed_override, const SeedPrepare &prepare) {
   SessionRecordReader rd;
   if (!rd.open(record_path)) {
     out = SessionReport();
@@ -2898,6 +2898,13 @@ bool CalibSessionRunner::run_replay(const std::string &record_path, const Sessio
   // may be patched so ONE recorded session can be scored across the seeding
   // matrix (blind vs chain-seeded, per block).
   SessionSeed seed = rd.seed();
+  std::string reason;
+  if (prepare && !prepare(seed, reason)) {
+    out = SessionReport();
+    out.final_state = RunnerState::ABORT;
+    out.abort_reason = reason;
+    return false;
+  }
   apply_seed_override(seed, seed_override);
   CalibSessionRunner runner(cfg, seed);
   bool is_imu = false;

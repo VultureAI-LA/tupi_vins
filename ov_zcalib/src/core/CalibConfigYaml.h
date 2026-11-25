@@ -8,6 +8,9 @@
  *   estimator_config.yaml  what the FILTER believes at boot and refines ONLINE.
  *   ov_zcalib.yaml          what the CALIBRATOR is GIVEN versus what it must EARN.
  *
+ * The device server reads it for live sessions; ov_zcalibrate --config applies the same
+ * file to host sessions (apply_calib_profile_seed), so one profile describes both.
+ *
  * Seed policies select initial parameter values; estimate policies select
  * which blocks may move and undergo acceptance checks. The active chain is
  * not independent calibration ground truth. Disable both seed_imu_intrinsics
@@ -112,7 +115,10 @@ struct CalibProfile {
   /// rig that waste is what saturates the (serialized, inline) tracker and sheds frames, and shed
   /// frames come back as destroyed windows. VIO itself tracks at 20-30 Hz on these rigs.
   double track_rate_hz = 30.0;
-  std::string base = "flight"; ///< "flight" (thin, <=60 s class) | "bench" (full shape, kalibr-grade)
+  /// Session shape: "flight" (thin, <=60 s class) | "bench" (full shape, kalibr-grade) |
+  /// "library" (the engine's general defaults, for rigs without a VOXL preset, e.g. a handheld
+  /// RealSense on a host). The same three presets a session record's profile tag restores.
+  std::string base = "flight";
   double collect_budget_s = 40.0;    ///< live cutover ceiling (a live stream has no EOF)
   double collect_min_eig = 5.0;      ///< early cutover once the WEAKEST direction is this well determined
   bool cpu_performance_mode = true;  ///< measured 3.1x on the solve; restored on exit
@@ -121,7 +127,36 @@ struct CalibProfile {
   /// Disable only where storage forbids it -- an unrecorded session cannot be replayed,
   /// cross-checked across platforms, or examined after the fact.
   bool record_session = true;
+  /// Top-level keys the loaded file named. The device applies every value above; a host replay
+  /// keeps its record's own calibration weights unless the file names them.
+  std::set<std::string> named;
 };
+
+inline bool valid_calib_profile_base(const std::string &base) {
+  return base == "flight" || base == "bench" || base == "library";
+}
+
+/// The record tag of a profile base; apply_profile_tag() builds its session shape.
+inline SessionProfile calib_profile_tag(const std::string &base) {
+  return base == "flight" ? SessionProfile::VOXL_FLIGHT : base == "bench" ? SessionProfile::VOXL : SessionProfile::LIBRARY;
+}
+
+/// The profile base a record tag names, or nullptr for an unsupported (EuRoC) record.
+inline const char *calib_profile_base(SessionProfile tag) {
+  switch (tag) {
+  case SessionProfile::VOXL_FLIGHT: return "flight";
+  case SessionProfile::VOXL: return "bench";
+  case SessionProfile::LIBRARY: return "library";
+  case SessionProfile::EUROC: break;
+  }
+  return nullptr;
+}
+
+inline SessionConfig calib_profile_session(const std::string &base) {
+  SessionConfig session;
+  apply_profile_tag(session, calib_profile_tag(base), /*cam_mode=*/-1);
+  return session;
+}
 
 inline bool valid_camera_pixel_sigma(double sigma) {
   uint64_t bits;
@@ -362,7 +397,7 @@ inline bool parse_calib_profile_bools(const cv::FileNode &root, const std::strin
 /// Zero densities are permitted (zero diffusion), as are the documented zero/off
 /// settings. These are input domains, not new calibration acceptance thresholds.
 inline bool validate_calib_profile(const CalibProfile &p, std::string &error) {
-  if (p.base != "flight" && p.base != "bench") { error = "profile must be exactly 'flight' or 'bench'"; return false; }
+  if (!valid_calib_profile_base(p.base)) { error = "profile must be exactly 'flight', 'bench' or 'library'"; return false; }
   const std::pair<const char *, double> nonnegative[] = {
       {"gyroscope_noise_density", p.noise.sigma_w}, {"gyroscope_random_walk", p.noise.sigma_wb},
       {"accelerometer_noise_density", p.noise.sigma_a}, {"accelerometer_random_walk", p.noise.sigma_ab},
@@ -449,11 +484,17 @@ inline bool parse_calib_profile_numbers(const cv::FileNode &root, const std::str
 /// Load a calibrator profile. A MISSING FILE IS NOT AN ERROR: the built-in defaults are the
 /// measured-good configuration, and the YAML exists to override them. Returns false only if
 /// the file exists but cannot be parsed, so a typo is loud rather than silently ignored.
-inline bool load_calib_profile(const std::string &path, CalibProfile &out) {
+/// @param absent_base session shape when the file has no 'profile' key (the device's "flight";
+///        a host replay passes its record's own tag, so the file changes only what it names).
+inline bool load_calib_profile(const std::string &path, CalibProfile &out, const std::string &absent_base = "flight") {
   // ---- built-in defaults first (the measured-good configuration) ----
   out = CalibProfile();
-  apply_voxl_profile(out.session);
-  apply_flight_overlay(out.session, /*set_cam_mode0=*/true);
+  if (!valid_calib_profile_base(absent_base)) {
+    PRINT_ERROR("[ov_zcalib] invalid default profile '%s': expected 'flight', 'bench' or 'library'\n", absent_base.c_str());
+    return false;
+  }
+  out.base = absent_base;
+  out.session = calib_profile_session(out.base);
   apply_voxl_noise_defaults(out.noise);
 
   FILE *f = std::fopen(path.c_str(), "rb");
@@ -481,6 +522,8 @@ inline bool load_calib_profile(const std::string &path, CalibProfile &out) {
       PRINT_ERROR("[ov_zcalib] invalid camera weighting in %s: %s\n", path.c_str(), error.c_str());
       return false;
     }
+    for (const auto &node : profile_yaml.root())
+      out.named.insert(node.name());
   } catch (const cv::Exception &e) {
     PRINT_ERROR("[ov_zcalib] cannot parse profile %s: %s\n", path.c_str(), e.what());
     return false;
@@ -495,14 +538,12 @@ inline bool load_calib_profile(const std::string &path, CalibProfile &out) {
   }
   if (!base.isNone())
     out.base = (std::string)base;
-  if (out.base != "flight" && out.base != "bench") {
-    PRINT_ERROR("[ov_zcalib] invalid profile '%s' in %s: expected exactly 'flight' or 'bench'\n", out.base.c_str(), path.c_str());
+  if (!valid_calib_profile_base(out.base)) {
+    PRINT_ERROR("[ov_zcalib] invalid profile '%s' in %s: expected exactly 'flight', 'bench' or 'library'\n", out.base.c_str(),
+                path.c_str());
     return false;
   }
-  out.session = SessionConfig();
-  apply_voxl_profile(out.session);
-  if (out.base == "flight")
-    apply_flight_overlay(out.session, /*set_cam_mode0=*/true);
+  out.session = calib_profile_session(out.base);
 
   // All options use the same file snapshot. Present malformed booleans are
   // errors even when optional; a typo must not silently preserve a true seed.
@@ -529,6 +570,71 @@ inline bool load_calib_profile(const std::string &path, CalibProfile &out) {
              out.camera_pixel_sigma, out.camera_pixel_sigma_by_name.size());
   PRINT_INFO("[ov_zcalib]   Tg precision ceiling %.6g (rad/s)/(m/s^2), raw local 1-sigma; consistency and verification also required\n",
              out.session.commit_abs_ceiling.at("tg"));
+  return true;
+}
+
+/// The IMU weights the file names replace @p noise's; the others keep the input's own.
+inline void apply_named_calib_noise(const CalibProfile &p, ImuNoise &noise) {
+  const std::pair<const char *, std::pair<double *, double>> weights[] = {
+      {"gyroscope_noise_density", {&noise.sigma_w, p.noise.sigma_w}},
+      {"gyroscope_random_walk", {&noise.sigma_wb, p.noise.sigma_wb}},
+      {"accelerometer_noise_density", {&noise.sigma_a, p.noise.sigma_a}},
+      {"accelerometer_random_walk", {&noise.sigma_ab, p.noise.sigma_ab}}};
+  for (const auto &weight : weights)
+    if (p.named.count(weight.first))
+      *weight.second.first = weight.second.second;
+}
+
+/// Apply a profile to a HOST session seed (ov_zcalibrate --config). The seed's own values are
+/// the chain: a record's seed, or a live stream's camera info. Axes the profile does not seed
+/// start blind, as on the device: identity rotation, zero lever arm and time offset, the
+/// identity IMU chain, zero Tg. Calibration weights (IMU densities, pixel sigmas) change only
+/// where the file names them: a record carries its producer's. @p camera_names are the
+/// cameras' canonical names in index order, or empty when the input does not carry them (a
+/// record): per-name pixel weights need them. Explicit per-block CLI seeds are applied after
+/// this, so they still win.
+inline bool apply_calib_profile_seed(const CalibProfile &p, SessionSeed &seed, const std::vector<std::string> &camera_names,
+                                     std::string &error) {
+  if (!p.seed.cam_intrinsics) {
+    error = "seed_cam_intrinsics: false is device-only; host sessions track with the cameras' own intrinsics";
+    return false;
+  }
+  seed.calib.imu = make_imu_seed(seed.calib.imu, p.seed);
+  apply_imu_estimate_policy(seed.calib.imu, p.estimate);
+  for (auto &cam : seed.calib.cams) {
+    if (!p.seed.extrinsic_rotation)
+      cam.q_ItoC = Eigen::Vector4d(0, 0, 0, 1);
+    if (!p.seed.extrinsic_position)
+      cam.p_IinC.setZero();
+    if (!p.seed.time_offset)
+      cam.td = 0.0;
+  }
+  apply_named_calib_noise(p, seed.calib.noise);
+  if (p.gravity_mag > 0.0)
+    seed.calib.grav_mag = p.gravity_mag;
+  const size_t n = seed.calib.cams.size();
+  const bool fallback_named = p.named.count("camera_pixel_sigma") != 0;
+  if (camera_names.size() != n) {
+    if (!p.camera_pixel_sigma_by_name.empty()) {
+      error = "camera_pixel_sigma_by_name needs camera names, which this input does not carry; use camera_pixel_sigma";
+      return false;
+    }
+    if (fallback_named)
+      for (auto &cam : seed.calib.cams)
+        cam.reprojection_sigma_px = p.camera_pixel_sigma;
+    return true;
+  }
+  std::vector<std::pair<size_t, std::string>> selected;
+  const std::set<std::string> known(camera_names.begin(), camera_names.end());
+  for (size_t i = 0; i < n; ++i)
+    selected.emplace_back(i, camera_names[i]);
+  std::map<size_t, double> resolved;
+  std::vector<std::string> unused;
+  if (!resolve_camera_pixel_noise(p, selected, known, resolved, unused, error))
+    return false;
+  for (const auto &entry : resolved)
+    if (fallback_named || p.camera_pixel_sigma_by_name.count(camera_names[entry.first]))
+      seed.calib.cams[entry.first].reprojection_sigma_px = entry.second;
   return true;
 }
 

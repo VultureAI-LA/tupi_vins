@@ -316,7 +316,94 @@ int main() {
                   seed_imu ? "ported" : "identity", seed_tg ? "ported" : "zero");
     }
   }
+  // ---- host sessions (ov_zcalibrate --config) ----
+  // The library base is the engine's own defaults; a file without 'profile' keeps the caller's
+  // base (a replay passes its record's tag), and a bad caller base is refused, not defaulted.
+  auto load_with = [](const std::string &body, CalibProfile &profile, const std::string &absent) {
+    char path[] = "/tmp/zcalib-host-profile-XXXXXX";
+    const int fd = ::mkstemp(path);
+    if (fd < 0)
+      return false;
+    const std::string yaml = "%YAML:1.0\n---\n" + body;
+    const bool written = ::write(fd, yaml.data(), yaml.size()) == (ssize_t)yaml.size();
+    ::close(fd);
+    const bool loaded = written && load_calib_profile(path, profile, absent);
+    std::remove(path);
+    return loaded;
+  };
+  const SessionConfig library_shape;
+  CalibProfile library, kept_bench, named;
+  check(load("profile: library\n", library) && library.base == "library" &&
+            library.session.harvester.max_clones == library_shape.harvester.max_clones &&
+            library.session.a_gate_mode == library_shape.a_gate_mode &&
+            library.session.solve_budget_s == library_shape.solve_budget_s && !library.session.retro_harvest,
+        "profile: library must restore the engine's own session shape");
+  check(load_with("estimate_tg: false\n", kept_bench, "bench") && kept_bench.base == "bench" &&
+            kept_bench.session.harvester.max_clones == bench.session.harvester.max_clones && !kept_bench.session.free_tg,
+        "a file without 'profile' must keep the caller's base and still apply its keys");
+  check(load_with("profile: flight\n", named, "library") && named.base == "flight" &&
+            named.session.harvester.max_clones == flight.session.harvester.max_clones,
+        "an explicit 'profile' must win over the caller's base");
+  CalibProfile refused;
+  check(!load_with("estimate_tg: false\n", refused, "voxl"), "an invalid caller base must be refused");
+  check(std::strcmp(calib_profile_base(SessionProfile::VOXL), "bench") == 0 &&
+            std::strcmp(calib_profile_base(SessionProfile::VOXL_FLIGHT), "flight") == 0 &&
+            std::strcmp(calib_profile_base(SessionProfile::LIBRARY), "library") == 0 &&
+            calib_profile_base(SessionProfile::EUROC) == nullptr &&
+            calib_profile_tag("bench") == SessionProfile::VOXL && calib_profile_tag("library") == SessionProfile::LIBRARY,
+        "profile bases and record tags must map both ways");
+
+  // The seed policy acts on the input's own values: unseeded axes start blind, seeded ones keep
+  // the chain, and the estimate policy freezes without replacing values.
+  SessionSeed chain;
+  chain.calib.cams.resize(2);
+  for (auto &cam : chain.calib.cams) {
+    cam.q_ItoC = Eigen::Vector4d(0.1, -0.2, 0.05, 0.97).normalized();
+    cam.p_IinC = Eigen::Vector3d(0.03, -0.01, 0.02);
+    cam.td = 0.004;
+  }
+  chain.calib.imu = ported;
+  chain.calib.imu.calib_dw = chain.calib.imu.calib_da = chain.calib.imu.calib_RAtoI = chain.calib.imu.calib_tg = true;
+  chain.calib.grav_mag = 9.81;
+  CalibProfile blind;
+  check(load_with("seed_imu_intrinsics: false\nseed_tg: false\nestimate_imu_intrinsics: false\ngravity_mag: 9.80665\n"
+                  "gyroscope_noise_density: 2.5e-3\ncamera_pixel_sigma: 0.8\ncamera_pixel_sigma_by_name:\n  right: 1.5\n",
+                  blind, "library"),
+        "host seed policy profile failed to load");
+  SessionSeed patched = chain;
+  std::string why;
+  check(apply_calib_profile_seed(blind, patched, {"left", "right"}, why), why.c_str());
+  check(exact(patched.calib.cams[0].q_ItoC, Eigen::Vector4d(0, 0, 0, 1)) && patched.calib.cams[1].p_IinC.isZero(0) &&
+            patched.calib.cams[0].td == 0.0,
+        "unseeded extrinsic axes must start blind");
+  check(exact(patched.calib.imu.dw, identity.dw) && patched.calib.imu.Tg.isZero(0) && !patched.calib.imu.calib_dw &&
+            !patched.calib.imu.calib_tg,
+        "an unseeded, unestimated IMU chain must start at identity and stay frozen");
+  check(patched.calib.grav_mag == 9.80665 && patched.calib.noise.sigma_w == 2.5e-3 &&
+            patched.calib.noise.sigma_a == chain.calib.noise.sigma_a,
+        "gravity_mag and the named weights must reach the seed; unnamed weights keep the input's");
+  check(patched.calib.cams[0].reprojection_sigma_px == 0.8 && patched.calib.cams[1].reprojection_sigma_px == 1.5,
+        "pixel weights must bind by camera name");
+  SessionSeed unnamed = chain;
+  check(!apply_calib_profile_seed(blind, unnamed, {}, why), "per-name pixel weights without camera names must be refused");
+  CalibProfile seeded;
+  check(load_with("seed_extrinsic_rotation: true\nseed_extrinsic_position: true\nseed_time_offset: true\n", seeded, "library"),
+        "seeded extrinsics profile failed to load");
+  SessionSeed kept = chain;
+  check(apply_calib_profile_seed(seeded, kept, {}, why) && exact(kept.calib.cams[1].q_ItoC, chain.calib.cams[1].q_ItoC) &&
+            exact(kept.calib.cams[0].p_IinC, chain.calib.cams[0].p_IinC) && kept.calib.cams[0].td == 0.004 &&
+            exact(kept.calib.imu.dw, ported.dw) && kept.calib.imu.calib_dw &&
+            kept.calib.cams[1].reprojection_sigma_px == chain.calib.cams[1].reprojection_sigma_px &&
+            kept.calib.noise.sigma_w == chain.calib.noise.sigma_w,
+        "seeded axes, and weights the file does not name, must keep the input's values");
+  CalibProfile device_only;
+  check(load_with("seed_cam_intrinsics: false\n", device_only, "library"), "seed_cam_intrinsics profile failed to load");
+  SessionSeed host_cams = chain;
+  check(!apply_calib_profile_seed(device_only, host_cams, {}, why), "seed_cam_intrinsics: false must be refused on a host");
+
   std::printf("%s camera pixel config: defaults, strict values, identity binding, reversed selection, unused and ad-hoc cameras\n",
+              failures ? "FAIL" : "PASS");
+  std::printf("%s host profile: library base, caller base, record tags, seed policy over a chain, device-only refusal\n",
               failures ? "FAIL" : "PASS");
   std::printf("%s IMU seed policy: parsed four-way independence, exact defaults, estimation switches preserved\n",
               failures ? "FAIL" : "PASS");
