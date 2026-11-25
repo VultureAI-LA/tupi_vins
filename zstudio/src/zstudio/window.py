@@ -2091,7 +2091,7 @@ class StudioWindow(QMainWindow):
         self.capture_button.setText("Stop recording")
         self.capture_button.setIcon(icon("stop", AMBER))
         self.connect_button.setEnabled(False)
-        self.run_button.setEnabled(False)
+        self.calibration_page.run_button.setEnabled(False)  # no solve while recording
         self.open_button.setEnabled(False)
         self.log("\n[capture] " + shlex.join([program] + args) + "\n")
         self.recorder.start(program, args)
@@ -2120,7 +2120,8 @@ class StudioWindow(QMainWindow):
         self.capture_button.setText("Record session")
         self.capture_button.setIcon(icon("record"))
         self.connect_button.setEnabled(True)
-        self.run_button.setEnabled(not self.job_active)
+        if not self.job_active:
+            self.calibration_page._refresh()  # re-evaluates whether Calibrate can run
         self.open_button.setEnabled(True)
 
     def _capture_error(self, error):
