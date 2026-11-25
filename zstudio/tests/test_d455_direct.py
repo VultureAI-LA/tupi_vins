@@ -905,6 +905,35 @@ class BridgeSettings(unittest.TestCase):
         self.assertEqual(sum("host arrival times" in p for p in problems), 1, problems)
         self.assertEqual(sum("kept its previous settings" in p for p in problems), 1, problems)
 
+    def test_a_camera_the_bridge_could_not_open_is_named(self):
+        """librealsense on a Mac may offer no right IR; the bridge skips it and zstudio says so."""
+        rgb_only = {"name": "Intel RealSense D455", "config": True, "imu": True, "imu_hz": 400, "streams": [{"stream": 2}]}
+        left_only = {**rgb_only, "streams": [{"stream": 0}]}
+        bridge = ConfigBridge(rgb_only, reply=left_only)
+        settings = self._settings(
+            bridge.port, camera_name="Left IR", image_topic="d455://infra1", info_topic="d455://infra1",
+            extra_cameras=[{"camera_name": "Right IR", "image_topic": "d455://infra2", "info_topic": "d455://infra2"}],
+        )
+        problems = self._run_source(bridge, settings)
+        named = [p for p in problems if "offers no" in p]
+        self.assertEqual(len(named), 1, problems)  # not for the hello before the settings applied
+        self.assertIn("Right IR", named[0])
+        self.assertNotIn("Left IR", named[0])
+
+    def test_a_usb2_link_is_explained(self):
+        """At 480 Mb/s the D455 offers no right IR: zstudio names the link, once."""
+        hello = {"name": "Intel RealSense D455", "config": True, "imu": True, "imu_hz": 400, "usb": "2.1",
+                 "streams": [{"stream": 2}]}
+        bridge = ConfigBridge(hello, reply={**hello, "streams": [{"stream": 0}]})
+        settings = self._settings(
+            bridge.port, camera_name="Left IR", image_topic="d455://infra1", info_topic="d455://infra1",
+            extra_cameras=[{"camera_name": "Right IR", "image_topic": "d455://infra2", "info_topic": "d455://infra2"}],
+        )
+        problems = self._run_source(bridge, settings)
+        self.assertEqual(sum("USB 2.1 link" in p for p in problems), 1, problems)
+        named = [p for p in problems if "offers no Right IR" in p]
+        self.assertTrue(named and "USB 3" in named[0], problems)
+
     def test_a_bridge_without_settings_support_is_explained(self):
         bridge = ConfigBridge({"name": "Intel RealSense D455", "imu": True, "imu_hz": 400}, wait=1.0)
         problems = self._run_source(bridge, self._settings(bridge.port))

@@ -473,6 +473,7 @@ class RosSource(QThread):
                 log.append(record)
                 if isinstance(record, d455.Hello):
                     device = record.device
+                    answered = configured  # a HELLO after our CONFIG streams what we asked for
                     if not configured:
                         configured = True
                         if device.get("config"):
@@ -484,10 +485,38 @@ class RosSource(QThread):
                                 "streams with its command-line options. Update and restart it to "
                                 "apply the camera and IMU settings chosen in Connect."
                             )
+                    usb = str(device.get("usb", ""))
+                    if usb.startswith("2") and usb != reported.get("usb"):
+                        self.problem.emit(
+                            f"The D455 is on a USB {usb} link (480 Mb/s): it offers fewer modes and no right "
+                            "IR, and RGB with IR can exceed the link. Use a USB 3 port and a USB 3 cable, "
+                            "plugged in firmly in one go."
+                        )
+                    reported["usb"] = usb
                     error = device.get("config_error")
                     if error and error != reported.get("config_error"):  # HELLO repeats it
                         self.problem.emit("The D455 kept its previous settings: " + str(error))
                     reported["config_error"] = error
+                    opened = device.get("streams")
+                    if answered and not error and isinstance(opened, list):
+                        # The bridge skips a requested camera librealsense does not offer; say so
+                        # instead of leaving its view empty.
+                        got = {s.get("stream") for s in opened if isinstance(s, dict)}
+                        missing = ", ".join(
+                            self.camera_settings[streams[s]]["camera_name"] for s in sorted(streams) if s not in got
+                        )
+                        if missing and missing != reported.get("missing"):
+                            self.problem.emit(
+                                f"The D455 offers no {missing} stream here, so it is not streamed"
+                                + (
+                                    ": it is on a USB 2 link, which leaves out the right IR. Use a USB 3 "
+                                    "port and cable."
+                                    if str(device.get("usb", "")).startswith("2")
+                                    else " (librealsense lists none); sudo zstudio_d455_bridge --list shows "
+                                    "what it offers."
+                                )
+                            )
+                        reported["missing"] = missing
                     stamps = str(device.get("stamps", ""))
                     if stamps and stamps != reported.get("stamps") and "until the first frame" not in stamps:
                         reported["stamps"] = stamps

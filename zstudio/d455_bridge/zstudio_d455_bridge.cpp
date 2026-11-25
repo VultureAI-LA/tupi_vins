@@ -618,6 +618,8 @@ public:
     serial_ = dev_.get_info(RS2_CAMERA_INFO_SERIAL_NUMBER);
     firmware_ = dev_.supports(RS2_CAMERA_INFO_FIRMWARE_VERSION) ? dev_.get_info(RS2_CAMERA_INFO_FIRMWARE_VERSION)
                                                                  : "unknown";
+    // "3.2", "2.1", ...: on a USB 2 link the camera offers fewer modes, and no right IR.
+    usb_ = dev_.supports(RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR) ? dev_.get_info(RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR) : "";
     for (auto &&sensor : dev_.query_sensors())
       for (auto &&p : sensor.get_stream_profiles()) available_.push_back(p);
   }
@@ -628,6 +630,8 @@ public:
   const std::string &name() const { return name_; }
   const std::string &serial() const { return serial_; }
   const std::string &firmware() const { return firmware_; }
+  const std::string &usb() const { return usb_; }
+  bool usb2() const { return !usb_.empty() && usb_[0] == '2'; }
   const std::vector<rs2::stream_profile> &available() const { return available_; }
   bool streaming() const { return streaming_; }
 
@@ -836,7 +840,15 @@ private:
                   "support. Run with --list to see the offered streams, or --no-imu to stream cameras only";
           return false;
         }
-        std::printf("warning: camera offers no %s stream; skipping it\n", w.label);
+        // Name what librealsense does offer for it (another format, or nothing at all).
+        std::string offered;
+        for (auto &q : available_)
+          if (q.stream_type() == w.type && (w.index <= 0 || q.stream_index() == w.index))
+            offered += (offered.empty() ? "" : ", ") + describe(q);
+        std::string note = offered.empty() ? " (librealsense lists no such stream)" : " (offered: " + offered + ")";
+        if (usb2()) note += "; the camera is on a USB " + usb_ + " link, use a USB 3 port and cable";
+        std::printf("warning: camera offers no %s stream in %s; skipping it%s\n", w.label, rs2_format_to_string(w.format),
+                    note.c_str());
         continue;
       }
       std::printf("%-8s %s\n", w.label, describe(p).c_str());
@@ -929,7 +941,8 @@ private:
                                                                   : gyro_profile.fps();
     std::ostringstream hello;
     hello << "{\"name\":\"" << json_escape(name_) << "\",\"serial\":\"" << json_escape(serial_)
-          << "\",\"firmware\":\"" << json_escape(firmware_) << "\",\"librealsense\":\"" << RS2_API_VERSION_STR
+          << "\",\"firmware\":\"" << json_escape(firmware_) << "\",\"usb\":\"" << json_escape(usb_)
+          << "\",\"librealsense\":\"" << RS2_API_VERSION_STR
           << "\",\"config\":true,\"emitter\":" << (opt.emitter ? "true" : "false")
           << ",\"rgb_rectified\":" << (rgb_rectified ? "true" : "false") << ",\"exposure_ms\":";
     if (opt.auto_exposure)
@@ -1048,7 +1061,7 @@ private:
   rs2::context &ctx_;
   rs2::device dev_;
   Outbox &outbox_;
-  std::string name_, serial_, firmware_;
+  std::string name_, serial_, firmware_, usb_;
   std::vector<rs2::stream_profile> available_;
   Options opt_;
   rs2::pipeline pipe_;
@@ -1167,9 +1180,14 @@ int main(int argc, char **argv) {
       std::perror("bind 127.0.0.1");
       return 1;
     }
-    std::printf("%s %s (firmware %s) streaming. In zstudio: Connect sensors -> "
+    std::printf("%s %s (firmware %s, USB %s) streaming. In zstudio: Connect sensors -> "
                 "RealSense D455, port %d. Ctrl+C to stop.\n",
-                camera.name().c_str(), camera.serial().c_str(), camera.firmware().c_str(), opt.port);
+                camera.name().c_str(), camera.serial().c_str(), camera.firmware().c_str(),
+                camera.usb().empty() ? "?" : camera.usb().c_str(), opt.port);
+    if (camera.usb2())
+      std::printf("warning: the camera is on a USB %s link (480 Mb/s): it offers fewer modes and no right IR. Use a "
+                  "USB 3 port and a USB 3 cable, plugged in firmly in one go.\n",
+                  camera.usb().c_str());
     std::fflush(stdout);
 
     auto last_report = std::chrono::steady_clock::now();
