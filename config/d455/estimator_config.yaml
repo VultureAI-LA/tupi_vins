@@ -11,6 +11,14 @@
 #
 # Start every run still for ~2 s, then move: static initialization waits for
 # the first motion after a still period, and ZUPT holds the state while still.
+#
+# D455 (handheld, mono): replayed on five recorded D455 runs, the VOXL-derived
+# values below the "D455 (stability)" marks diverged on four (3.8-28.6 m/s, the
+# accelerometer bias at 0.6-5.4 m/s^2): dynamic initialization from low-parallax
+# handheld motion started with a wrong gravity direction or velocity that the few
+# usable features could not correct, and a 20x MSCKF gate let poor tracks in.
+# With them as here, the runs that held still initialized and stayed within
+# 0.6 m (peak 0.6 m/s); none diverged.
 
 verbosity: "INFO"
 
@@ -29,9 +37,10 @@ calib_imu_intrinsics: false
 calib_imu_g_sensitivity: false
 
 max_clones: 11
-max_slam: 30
-max_slam_in_update: 15
-max_msckf_in_update: 10
+# D455 (stability): upstream rs_d455's budgets (VOXL: 30 / 15 / 10)
+max_slam: 50
+max_slam_in_update: 25
+max_msckf_in_update: 40
 dt_slam_delay: 2
 
 gravity_mag: 9.81
@@ -64,7 +73,10 @@ init_imu_thresh: 1.0
 init_max_disparity: 20.0
 init_max_features: 50
 
-init_dyn_use: true
+# D455 (stability): initialize from a still start (gravity from the resting
+# accelerometer, zero velocity). zstudio asks for it while a live run waits; a
+# recording that moves from its first seconds still gets dynamic initialization.
+init_dyn_use: false
 init_dyn_mle_opt_calib: false
 init_dyn_mle_max_iter: 50
 init_dyn_mle_max_time: 0.05
@@ -121,13 +133,13 @@ filepath_gt: "/tmp/ov_groundtruth.txt"
 use_klt: true
 # D455: desktop hosts have no libmodal-flow; zstudio offers TrackOCL when built
 use_gpu: false
-# D455: 640x480 RGB with a ~87 deg field of view, half the VOXL 1280x800 width:
-# more points at a proportionally smaller spacing keep the grid populated.
-num_pts: 120
+# D455 (stability): upstream rs_d455's 200 points at 15 px spacing (VOXL: 120 at
+# 20 px); at 640x480 they keep the grid populated through blur and dim walls.
+num_pts: 200
 fast_threshold: 15
 grid_x: 5
 grid_y: 5
-min_px_dist: 20
+min_px_dist: 15
 knn_ratio: 0.70
 track_frequency: 30.0
 downsample_cameras: false
@@ -149,7 +161,8 @@ downsize_aruco: true
 
 # camera noises and chi-squared threshold multipliers
 up_msckf_sigma_px: 1.2
-up_msckf_chi2_multipler: 20.0
+# D455 (stability): the standard 95% gate (VOXL: 20x, which let poor tracks in)
+up_msckf_chi2_multipler: 1.0
 up_slam_sigma_px: 1.2
 up_slam_chi2_multipler: 1.0
 up_aruco_sigma_px: 1.0

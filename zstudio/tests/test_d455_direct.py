@@ -6,6 +6,7 @@ tests need no camera and no root. Tests that need built binaries
 """
 
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -330,6 +331,33 @@ class LiveLogTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.log = live_log_from(stream_records())
+
+    def test_a_live_run_waits_for_a_still_start(self):
+        """A live run starts at Run, not at the log's first seconds: the d455 preset keeps its
+        static initialization even when the camera was moving when zstudio connected; a recording
+        that moves from its start still gets dynamic initialization."""
+        from zstudio.params import ParamFile
+        from zstudio.vioconfig import generate, list_templates
+
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        moving = []
+        for raw in stream_records(seconds=4.0):
+            kind, stamp = raw[4], d455.HEADER.unpack_from(raw)[6]
+            if kind == d455.IMU:  # waving the camera: no rest in the first seconds
+                w = 1.5 * math.sin(7 * stamp)
+                raw = message(d455.IMU, 0, 0, stamp, struct.pack("<6d", w, -w, 0.3, 0.1 + 3 * w, -9.78, 0.2 - w))
+            moving.append(raw)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log = live_log_from(moving)
+        config, notes = generate(log, log.cameras, log.imus[0], tmp / "live", template="d455")
+        self.assertIs(ParamFile.load(config).value("init_dyn_use"), False)
+        self.assertTrue(any("hold the camera still" in n for n in notes), notes)
+        log.live = False  # the same data, replayed from its start
+        config, notes = generate(log, log.cameras, log.imus[0], tmp / "replay", template="d455")
+        self.assertIs(ParamFile.load(config).value("init_dyn_use"), True)
+        self.assertTrue(any("already moving" in n for n in notes), notes)
 
     def test_ready_with_calibration_and_three_seconds_of_imu(self):
         self.assertTrue(self.log.ready)

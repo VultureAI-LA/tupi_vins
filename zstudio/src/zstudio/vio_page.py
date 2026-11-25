@@ -1098,7 +1098,11 @@ class VioPage(QWidget):
         set_pill_color(self.status, AMBER)
         self.run_button.setEnabled(False)
         self.stop_button.setEnabled(True)
-        self.view.status = "Waiting for the filter to initialize…"
+        self.view.status = (
+            "Hold the camera still for about 2 s, then move it: OpenVINS starts from a still moment."
+            if self.is_live
+            else "Waiting for the filter to initialize…"
+        )
         self.tabs.setCurrentIndex(0)
         self.timer.start(50)
 
