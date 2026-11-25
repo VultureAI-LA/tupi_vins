@@ -479,14 +479,36 @@ class CalibrationPage(QWidget):
                     _check(fast, f"IMU {rate:.0f} Hz" + ("" if fast else " (needs at least 200 Hz)"))
                 )
                 exposure = live.device.get("exposure_ms")
+                stamps = str(live.device.get("stamps", ""))
+                centered = stamps.startswith("exposure center")
                 if exposure is None:
-                    text = "Camera auto-exposure: expect blur and a larger time offset"
+                    mode = "Camera auto-exposure (more motion blur)"
                 elif live.device.get("exposure_control") == "auto-gain":
                     longest = live.device.get("max_exposure_ms", exposure)
-                    text = f"Exposure {exposure:g}–{longest:g} ms with gain control, exposure-centered stamps"
+                    mode = f"Exposure {exposure:g}–{longest:g} ms with gain control"
                 else:
-                    text = f"Fixed exposure {exposure:g} ms, exposure-centered stamps"
-                self.checks.addWidget(_check(exposure is not None, text, hint=exposure is None))
+                    mode = f"Fixed exposure {exposure:g} ms"
+                self.checks.addWidget(
+                    _check(
+                        centered,
+                        mode
+                        + (
+                            ", exposure-centered stamps"
+                            if centered
+                            else ", frame-time stamps: a larger time offset to estimate"
+                        ),
+                        hint=not centered,
+                    )
+                )
+                if "HOST ARRIVAL" in stamps:
+                    self.checks.addWidget(
+                        _check(
+                            False,
+                            "Camera stamps are host arrival times on this machine: USB timing "
+                            "jitter limits calibration",
+                            hint=True,
+                        )
+                    )
         else:
             path = self.session_edit.text().strip()
             ok = bool(path) and Path(path).expanduser().is_file()

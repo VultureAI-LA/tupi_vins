@@ -703,6 +703,15 @@ class BridgeSettings(unittest.TestCase):
         self.assertEqual(payload, " ".join(settings.d455_bridge_args()))
         self.assertTrue(any("kept its previous settings" in p for p in problems), problems)
 
+    def test_host_arrival_stamps_and_repeated_errors_are_reported_once(self):
+        hello = {"name": "Intel RealSense D455", "config": True, "imu": True, "imu_hz": 400,
+                 "stamps": "exposure center (per-frame exposure); HOST ARRIVAL TIME (no camera timestamps)",
+                 "config_error": "the gyro runs at 100 Hz here"}
+        bridge = ConfigBridge(hello, reply=hello)  # the same HELLO twice, as on a re-send
+        problems = self._run_source(bridge, self._settings(bridge.port))
+        self.assertEqual(sum("host arrival times" in p for p in problems), 1, problems)
+        self.assertEqual(sum("kept its previous settings" in p for p in problems), 1, problems)
+
     def test_a_bridge_without_settings_support_is_explained(self):
         bridge = ConfigBridge({"name": "Intel RealSense D455", "imu": True, "imu_hz": 400}, wait=1.0)
         problems = self._run_source(bridge, self._settings(bridge.port))

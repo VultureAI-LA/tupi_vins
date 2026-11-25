@@ -319,8 +319,8 @@ class SourceDialog(QDialog):
                 "rooms; it trades brightness for motion blur.",
                 "fixed": "Stamps stay at the exposure center. Too dark an image costs features and "
                 "makes VIO drift.",
-                "camera": "Stamps are the camera's frame times, not exposure centers; calibration "
-                "then estimates a larger time offset.",
+                "camera": "Stamps are exposure centers when the camera reports each frame's exposure "
+                "(the helper prints which); long exposures still blur fast motion.",
             }[mode]
         )
 

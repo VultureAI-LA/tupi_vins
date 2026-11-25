@@ -467,6 +467,7 @@ class RosSource(QThread):
     def _d455_stream(self, connection, streams, d455):
         log, announced, stamp_kind = self.live_log, False, {}
         configured = False  # this connection's CONFIG request has been sent
+        reported = {}  # HELLO facts already shown (it is sent again when they change)
         for record in connection.records(self.isInterruptionRequested):
             try:
                 log.append(record)
@@ -483,10 +484,19 @@ class RosSource(QThread):
                                 "streams with its command-line options. Update and restart it to "
                                 "apply the camera and IMU settings chosen in Connect."
                             )
-                    if device.get("config_error"):
-                        self.problem.emit(
-                            "The D455 kept its previous settings: " + str(device["config_error"])
-                        )
+                    error = device.get("config_error")
+                    if error and error != reported.get("config_error"):  # HELLO repeats it
+                        self.problem.emit("The D455 kept its previous settings: " + str(error))
+                    reported["config_error"] = error
+                    stamps = str(device.get("stamps", ""))
+                    if stamps and stamps != reported.get("stamps") and "until the first frame" not in stamps:
+                        reported["stamps"] = stamps
+                        self.state.emit("D455 image stamps: " + stamps)
+                        if "HOST ARRIVAL" in stamps:
+                            self.problem.emit(
+                                "The D455's frames carry host arrival times on this machine (no "
+                                "camera timestamps): USB delay jitter limits VIO and calibration."
+                            )
                     imu = (
                         f" · IMU {device['imu_hz']} Hz" if device.get("imu") else " · no IMU"
                     )

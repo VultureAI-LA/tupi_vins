@@ -37,13 +37,17 @@
 // (10 ms, as zstudio's ROS D455 profile d455_launch.py sets it) and the bridge
 // keeps the image bright itself (brightness.h): gain first, then exposure up to
 // --max-exposure-ms (20 ms). --fixed-exposure or --gain hold RGB fixed; IR keeps
-// the fixed --exposure-ms. The frame timestamp marks the end of exposure, so with
-// exposure E the exposure center is stamp - E/2 (the relation the ROS ingress
-// bridge measured from metadata, including the RGB 100 us unit quirk); IR uses
-// the per-frame metadata when librealsense provides it. Right after an RGB
-// exposure change a frame or two may still carry the previous exposure: a
-// centering error of at most half the change. --auto-exposure hands exposure back
-// to the camera and keeps frame timestamps.
+// the fixed --exposure-ms. --auto-exposure hands exposure back to the camera.
+//
+// Timestamps: the frame timestamp marks the end of exposure, so with exposure E
+// the exposure center is stamp - E/2 (the relation the ROS ingress bridge
+// measured from metadata). E is each frame's own exposure from its metadata
+// when the camera reports it (RGB in 100 us units, the quirk that bridge
+// verified), in every exposure mode, so it is exact even mid brightness change
+// and under auto-exposure; otherwise E is the exposure set here, and under the
+// camera's auto-exposure the stamps stay frame times. IR prefers its
+// SENSOR_TIMESTAMP metadata. Each stream's clock and stamp source are printed
+// when streaming starts and reported in HELLO "stamps".
 //
 // RGB is rectified exactly as the ROS ingress bridge does
 // (cv2.initUndistortRectifyMap(K, D, I, K) with D as OpenCV plumb_bob), so both
@@ -536,6 +540,24 @@ bool has_distortion(const rs2_intrinsics &k) {
   return std::any_of(std::begin(k.coeffs), std::end(k.coeffs), [](float c) { return c != 0.f; });
 }
 
+// The exposure a frame was actually taken with, from its metadata. The RGB
+// (UVC) camera reports it in 100 us units, the stereo module in us: the unit
+// quirk zstudio's ROS bridge verified against SENSOR_TIMESTAMP on hardware.
+bool frame_exposure(const rs2::frame &f, bool rgb, double &seconds) {
+  if (!f.supports_frame_metadata(RS2_FRAME_METADATA_ACTUAL_EXPOSURE)) return false;
+  seconds = static_cast<double>(f.get_frame_metadata(RS2_FRAME_METADATA_ACTUAL_EXPOSURE)) * (rgb ? 1e-4 : 1e-6);
+  return seconds > 0.0 && seconds < 0.2;
+}
+
+const char *domain_name(rs2_timestamp_domain domain) {
+  switch (domain) {
+  case RS2_TIMESTAMP_DOMAIN_GLOBAL_TIME: return "global time (camera clock mapped to the host)";
+  case RS2_TIMESTAMP_DOMAIN_HARDWARE_CLOCK: return "camera hardware clock";
+  case RS2_TIMESTAMP_DOMAIN_SYSTEM_TIME: return "HOST ARRIVAL TIME (no camera timestamps: USB delay and jitter)";
+  default: return "unknown clock";
+  }
+}
+
 // Exposure-center stamp from per-frame metadata, as the ROS bridge does for IR:
 // SENSOR_TIMESTAMP (mid-exposure) minus FRAME_TIMESTAMP, both wrapping 32-bit us.
 bool exposure_center(const rs2::frame &f, double &stamp_s) {
@@ -683,8 +705,12 @@ public:
   }
 
   // HELLO for the settings in use; `config_error` names a rejected CONFIG request.
+  // "stamps" says how the image stamps were made, once the first frame showed it.
   std::vector<uint8_t> hello(const std::string &config_error) const {
     std::string text = hello_;
+    const std::string token = "@STAMPS@";
+    const size_t at = text.find(token);
+    if (at != std::string::npos) text.replace(at, token.size(), json_escape(stamps_summary()));
     if (!config_error.empty()) text.insert(text.size() - 1, ",\"config_error\":\"" + json_escape(config_error) + "\"");
     return message(HELLO, 0, 0, 0.0, text.data(), text.size());
   }
@@ -761,11 +787,22 @@ private:
   }
 
   bool configure(const Options &opt, std::string &error) {
+    imu_corrected_ = false;
     for (auto &&sensor : dev_.query_sensors()) {
       if (sensor.supports(RS2_OPTION_GLOBAL_TIME_ENABLED)) sensor.set_option(RS2_OPTION_GLOBAL_TIME_ENABLED, 1.f);
       if (sensor.supports(RS2_OPTION_EMITTER_ENABLED))
         sensor.set_option(RS2_OPTION_EMITTER_ENABLED, opt.emitter ? 1.f : 0.f);
+      // The IMU's factory calibration (scale, bias, axis alignment), applied by
+      // librealsense. Uncorrected, an accelerometer scale error of ~1 % looks like
+      // a bias that changes as the camera turns, and VIO drifts with it.
+      if (opt.imu && sensor.is<rs2::motion_sensor>() && sensor.supports(RS2_OPTION_ENABLE_MOTION_CORRECTION)) {
+        sensor.set_option(RS2_OPTION_ENABLE_MOTION_CORRECTION, 1.f);
+        imu_corrected_ = sensor.get_option(RS2_OPTION_ENABLE_MOTION_CORRECTION) > 0.5f;
+      }
     }
+    if (opt.imu)
+      std::printf("IMU      %s\n", imu_corrected_ ? "factory calibration applied (motion correction on)"
+                                                  : "raw: this camera offers no motion correction");
     // Exposure (seconds) actually applied per stream kind; 0 = automatic.
     rgb_exposure_s_ = ir_exposure_s_ = 0.0;
     rgb_gain_ = -1.0;
@@ -909,6 +946,10 @@ private:
 
     imu_.reset(opt.imu_method);
     centered_ir_ = false;
+    {
+      std::lock_guard<std::mutex> lock(notes_mutex_);
+      for (StampNote &note : notes_) note = StampNote{};  // report the new streams' stamps afresh
+    }
     // Created before the pipeline so the frame callback always sees it.
     if (controlled && opt.color) brightness_.reset(new RgbBrightness(limits_, 1e-4, rgb_exposure_s_, rgb_gain_));
     opt_ = opt;
@@ -946,17 +987,41 @@ private:
     hello << ",\"exposure_control\":\"" << (opt.auto_exposure ? "camera" : brightness_ ? "auto-gain" : "fixed")
           << "\"";
     if (brightness_) hello << ",\"max_exposure_ms\":" << limits_.max_s * 1e3;
-    hello << ",\"stamps\":\"" << (opt.auto_exposure ? "frame timestamp" : "exposure center") << "\""
+    hello << ",\"stamps\":\"@STAMPS@\""  // filled in by hello() from the frames seen
           << ",\"imu\":" << (opt.imu ? "true" : "false");
     if (opt.imu)
       hello << ",\"imu_hz\":" << imu_hz << ",\"gyro_hz\":" << gyro_profile.fps()
             << ",\"accel_hz\":" << accel_profile.fps() << ",\"imu_method\":\""
-            << zstudio::imu_method_name(opt.imu_method) << "\"";
+            << zstudio::imu_method_name(opt.imu_method) << "\""
+            << ",\"imu_corrected\":" << (imu_corrected_ ? "true" : "false");
     hello << ",\"streams\":[" << streams_json.str() << "]"
           << ",\"offers\":{\"gyro_hz\":" << json_list(gyro_rates) << ",\"accel_hz\":" << json_list(accel_rates)
           << ",\"infrared\":" << (infrared ? "true" : "false") << "}}";
     hello_ = hello.str();
     return true;
+  }
+
+  // How a stream's stamps are made (clock + centering), printed when it changes.
+  void note_stamps(Stream stream, rs2_timestamp_domain domain, const char *source) {
+    std::lock_guard<std::mutex> lock(notes_mutex_);
+    StampNote &note = notes_[stream];
+    if (note.source == source && note.domain == domain) return;
+    note.source = source;
+    note.domain = domain;
+    if (++note.changes > 8) return;  // a camera that alternates must not flood the console
+    std::printf("%-8s stamps: %s; %s\n", stream == RGB ? "RGB" : stream == LEFT_IR ? "left IR" : "right IR",
+                note.source.c_str(), domain_name(domain));
+    std::fflush(stdout);
+  }
+
+  std::string stamps_summary() const {
+    std::lock_guard<std::mutex> lock(notes_mutex_);
+    for (Stream s : {RGB, LEFT_IR, RIGHT_IR}) {
+      const StampNote &note = notes_[s];
+      if (note.domain >= 0)
+        return note.source + "; " + domain_name(static_cast<rs2_timestamp_domain>(note.domain));
+    }
+    return opt_.auto_exposure ? "frame timestamp (until the first frame)" : "exposure center (until the first frame)";
   }
 
   static Stream stream_of(const rs2::stream_profile &p) {
@@ -965,18 +1030,26 @@ private:
 
   void on_video(const rs2::video_frame &f) {
     Stream stream = stream_of(f.get_profile());
+    const bool rgb = stream == RGB;
     double stamp = f.get_timestamp() * 1e-3;
     uint16_t flags = 0;
-    const double exposure_s =
-        stream != RGB ? ir_exposure_s_ : brightness_ ? brightness_->exposure_s() : rgb_exposure_s_;
-    if (stream != RGB && exposure_center(f, stamp)) {
-      flags |= 1;  // IR: per-frame metadata
-      centered_ir_ = true;
-    } else if (exposure_s > 0.0) {
-      stamp -= 0.5 * exposure_s;  // manual exposure: the stamp marks its end
+    // The exposure this frame was taken with: its metadata when the camera
+    // reports it (exact in every exposure mode, also mid brightness change),
+    // else the exposure set here (none under the camera's auto-exposure).
+    double exposure_s = 0.0;
+    const bool measured = frame_exposure(f, rgb, exposure_s);
+    if (!measured) exposure_s = !rgb ? ir_exposure_s_ : brightness_ ? brightness_->exposure_s() : rgb_exposure_s_;
+    const char *source = "frame timestamp (exposure unknown)";
+    if (!rgb && exposure_center(f, stamp)) {
       flags |= 1;
-      if (stream != RGB) centered_ir_ = true;
+      source = "exposure center (sensor timestamp)";
+    } else if (exposure_s > 0.0) {
+      stamp -= 0.5 * exposure_s;  // the frame timestamp marks the end of exposure
+      flags |= 1;
+      source = measured ? "exposure center (per-frame exposure)" : "exposure center (set exposure)";
     }
+    if (!rgb && (flags & 1)) centered_ir_ = true;
+    note_stamps(stream, f.get_frame_timestamp_domain(), source);
     uint32_t w = f.get_width(), h = f.get_height(), c = f.get_bytes_per_pixel();
     std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * c);
     const uint8_t *src = static_cast<const uint8_t *>(f.get_data());
@@ -1024,8 +1097,16 @@ private:
   std::unique_ptr<RgbBrightness> brightness_;
   std::vector<std::vector<uint8_t>> calibration_;
   std::string hello_;
+  struct StampNote {
+    std::string source;
+    int domain = -1;
+    int changes = 0;
+  };
+  mutable std::mutex notes_mutex_;
+  StampNote notes_[3];  // by Stream
   size_t video_streams_ = 0;
   double rgb_exposure_s_ = 0.0, ir_exposure_s_ = 0.0, rgb_gain_ = -1.0;
+  bool imu_corrected_ = false;  // librealsense applies the IMU's factory calibration
   zstudio::BrightnessLimits limits_{};
   bool runtime_brightness_ = true;  // options can change while streaming (else: set at start-up)
   // Where a start-up without runtime control settled (kept across restarts: same room).
@@ -1143,7 +1224,8 @@ int main(int argc, char **argv) {
       std::fflush(stdout);
       outbox.set_connected(true);
       try {
-        send_all(client, camera.hello(config_error));
+        std::vector<uint8_t> hello_sent = camera.hello(config_error);
+        send_all(client, hello_sent);
         for (auto &m : camera.calibration()) send_all(client, m);
         auto last_info = std::chrono::steady_clock::now();
         std::vector<uint8_t> msg;
@@ -1163,7 +1245,8 @@ int main(int argc, char **argv) {
               outbox.set_connected(false);  // nothing from the old settings after the new HELLO
               apply_config(camera, opt, startup, payload, config_error);
               outbox.set_connected(true);
-              send_all(client, camera.hello(config_error));
+              hello_sent = camera.hello(config_error);
+              send_all(client, hello_sent);
               for (auto &m : camera.calibration()) send_all(client, m);
               std::fflush(stdout);
             }
@@ -1171,6 +1254,11 @@ int main(int argc, char **argv) {
           if (outbox.pop(msg)) send_all(client, msg);
           auto now = std::chrono::steady_clock::now();
           if (now - last_info > std::chrono::seconds(2)) {
+            std::vector<uint8_t> hello_now = camera.hello(config_error);
+            if (hello_now != hello_sent) {  // e.g. the first frame showed how stamps are made
+              send_all(client, hello_now);
+              hello_sent = std::move(hello_now);
+            }
             for (auto &m : camera.calibration()) send_all(client, m);
             last_info = now;
           }

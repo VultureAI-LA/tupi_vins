@@ -234,8 +234,11 @@ kept. The bridge's command-line options set the values it starts with.
   gyro rate; *copy* gives every gyroscope and accelerometer sample, each with
   the other sensor's latest value (gyro + accelerometer rate, uneven).
   `imu_merge.h` holds both, unit tested with interleaved streams
-  (`--gyro-fps`, `--accel-fps`, `--imu-method`). A missing or slower IMU is
-  an error.
+  (`--gyro-fps`, `--accel-fps`, `--imu-method`). The bridge turns on
+  librealsense's motion correction, the IMU's factory scale, bias and axis
+  alignment, and says whether the camera offers it: uncorrected, a
+  percent-level accelerometer scale error turns into a bias that changes as
+  the camera turns. A missing or slower IMU is an error.
 * **Exposure.** The camera's auto-exposure stays off: at 30 fps it lets RGB
   exposure grow to a whole frame (33 ms) and smears motion. RGB starts at
   10 ms and the bridge keeps the image bright itself (`brightness.h`): gain
@@ -244,10 +247,18 @@ kept. The bridge's command-line options set the values it starts with.
   recorded session with its frames at a third of their brightness made the
   estimate drift 2.3 m at rest instead of 6 mm, because noise in the dark
   frames defeats the stillness check. The bridge prints the RGB exposure, gain
-  and image level every 10 s. Stamps are moved to the exposure center
-  (`stamp - exposure/2`, the relation the ROS bridge measured from metadata).
-  `--fixed-exposure` or `--gain` hold RGB fixed; `--auto-exposure` hands
-  exposure back to the camera (uncentered stamps).
+  and image level every 10 s. `--fixed-exposure` or `--gain` hold RGB fixed;
+  `--auto-exposure` hands exposure back to the camera.
+* **Timestamps** are exposure centers, `stamp - exposure/2` (the relation the
+  ROS bridge measured from metadata), in every exposure mode: with each
+  frame's reported exposure when the camera sends it (RGB reports 100 us
+  units), else with the exposure the bridge set. Under the camera's
+  auto-exposure without that metadata they stay frame times, and a varying
+  exposure then moves the true image time by up to half a frame: on a
+  recording made that way, OpenVINS diverged whenever zero-velocity updates
+  stopped. When streaming starts the bridge prints each stream's clock and
+  stamp source, and zstudio shows them; a stream on *host arrival time* has no
+  camera timestamps and carries USB delay jitter.
 * **RGB** is rectified once in the bridge with its full plumb_bob model,
   exactly as `ov_zcalib_realsense_bridge` does
   (`initUndistortRectifyMap(K, D, I, K)`; checked against OpenCV in
