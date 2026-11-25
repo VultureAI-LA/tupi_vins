@@ -39,6 +39,8 @@ struct LinearSeedReport {
   double g_mag = 0.0;            ///< |g| of the unconstrained solve (health: vs grav_mag)
   double ba_mag = 0.0;           ///< |ba| of the linear solve (health: vs max_ba_mag)
   double mean_ang_resid = 0.0;   ///< mean bearing angular residual of the linear solution [rad]
+  double median_ang_resid = 0.0; ///< median of the same residuals [rad] (diagnostic: outliers vs model)
+  int feats_behind = 0;          ///< tracks dropped from the solve as triangulated behind a camera (seeded at the median depth)
   int feats_solved = 0;
   int feats_fallback = 0;        ///< near-singular tracks seeded at the median depth
   double median_depth = 0.0;
@@ -57,7 +59,12 @@ struct LinearSeedConfig {
   /// depth. A fixed angular gate is depth-blind -- 0.1 m of kinematic drift is
   /// 1.4 deg at 4 m but 14 deg at 0.4 m (close-range kalibr-sample lesson).
   double max_mean_metric_resid = 0.10; ///< [m]
-  double max_fallback_frac = 0.5; ///< reject if most tracks were unsolvable
+  double max_fallback_frac = 0.5; ///< reject if most tracks were unsolvable (degenerate or behind a camera)
+  /// Cheirality: a track whose linear triangulation lies behind, or nearer than this along the ray
+  /// to, any camera that observed it is dropped from the kinematic solve and seeded at the median
+  /// depth. [m]
+  double min_feature_depth = 0.05;
+  int cheirality_passes = 4; ///< solves at most (each without the tracks the previous one placed behind a camera)
   double fallback_depth = 4.0;    ///< used only when NO feature solved (degenerate window)
   double ba_prior_sigma = 0.05;   ///< [m/s^2] Tikhonov scale on the linear accel bias
   double max_ba_mag = 0.5;        ///< [m/s^2] reject wild bias solutions (health gate)

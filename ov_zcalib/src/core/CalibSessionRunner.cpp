@@ -601,9 +601,10 @@ void CalibSessionRunner::handle_window_(WindowData &&w, const WindowMeta &m) {
     }
     if (cfg_.verbose)
       std::printf("[session] window %d REJECTED by seed gates: |g|=%.2f (%.2f) |ba|=%.3f ang=%.1f mrad metric=%.3f m "
-                  "(depth %.2f) solved=%d/%d fallback=%d\n",
+                  "(depth %.2f) solved=%d/%d fallback=%d (behind a camera %d) median ang=%.1f mrad\n",
                   rep_.windows_harvested, sr.g_mag, calib_.grav_mag, sr.ba_mag, 1e3 * sr.mean_ang_resid,
-                  sr.mean_ang_resid * sr.median_depth, sr.median_depth, sr.feats_solved, (int)w.num_feats, sr.feats_fallback);
+                  sr.mean_ang_resid * sr.median_depth, sr.median_depth, sr.feats_solved, (int)w.num_feats, sr.feats_fallback,
+                  sr.feats_behind, 1e3 * sr.median_ang_resid);
     return;
   }
   // Two-stage admission (solver-time): the reservoir decision is fingerprint-

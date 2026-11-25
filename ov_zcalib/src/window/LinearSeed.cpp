@@ -316,69 +316,110 @@ bool LinearSeed::seed_window(WindowData &win, const SharedCalib &calib, const Ei
   // ---- Schur on y; near-singular tracks deferred to the depth fallback ----
   std::vector<Eigen::Matrix3d> Aff_inv(F);
   std::vector<char> solvable(F, 0);
-  Eigen::Matrix<double, 9, 9> Sch = Ayy;
-  Eigen::Matrix<double, 9, 1> r = by;
   for (int f = 0; f < F; ++f) {
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(Aff[f]);
     if (eig.eigenvalues()(0) < cfg.min_block_eig * std::max(Aff[f].trace(), 1e-30))
       continue;
     solvable[f] = 1;
     Aff_inv[f] = eig.eigenvectors() * eig.eigenvalues().cwiseInverse().asDiagonal() * eig.eigenvectors().transpose();
-    Sch.noalias() -= Afy[f].transpose() * (Aff_inv[f] * Afy[f]);
-    r.noalias() -= Afy[f].transpose() * (Aff_inv[f] * bf[f]);
   }
-  Eigen::LLT<Eigen::Matrix<double, 9, 9>> llt(Sch);
-  if (llt.info() != Eigen::Success)
-    return false;
-  Eigen::Matrix<double, 9, 1> y = llt.solve(r);
-
-  // health FIRST on the unconstrained gravity (the |g| deviation is the metric)
-  rep.g_mag = y.segment<3>(3).norm();
-  if (rep.g_mag < 1e-6 || std::abs(rep.g_mag - calib.grav_mag) > cfg.max_g_mag_dev * calib.grav_mag)
-    return false;
-
-  // ---- constrained re-solve on the |g| = grav_mag sphere tangent ----
-  // Projecting only the direction after the fact breaks the seed's kinematic
-  // self-consistency (the |g| gap lands in the un-robustified IMU factors as a
-  // huge whitened residual and strands the micro-BA). Substitute
-  // g = g0 + B*delta (g0 = grav_mag * ghat, B = tangent basis) into the SAME
-  // normal equations and re-solve [v0, delta(2), ba] exactly.
-  {
-    const Eigen::Vector3d ghat = y.segment<3>(3) / rep.g_mag;
-    const Eigen::Vector3d g0 = calib.grav_mag * ghat;
-    // tangent basis via the least-aligned axis (the S2 parameterization rule)
-    int amin = 0;
-    for (int i = 1; i < 3; ++i)
-      if (std::abs(ghat(i)) < std::abs(ghat(amin)))
-        amin = i;
-    const Eigen::Vector3d b1 = (Eigen::Vector3d::Unit(amin) - ghat * ghat(amin)).normalized();
-    const Eigen::Vector3d b2 = ghat.cross(b1);
-    Eigen::Matrix<double, 9, 8> M = Eigen::Matrix<double, 9, 8>::Zero();
-    M.block<3, 3>(0, 0).setIdentity();
-    M.block<3, 1>(3, 3) = b1;
-    M.block<3, 1>(3, 4) = b2;
-    M.block<3, 3>(6, 5).setIdentity();
-    Eigen::Matrix<double, 9, 1> y0 = Eigen::Matrix<double, 9, 1>::Zero();
-    y0.segment<3>(3) = g0;
-
-    Eigen::Matrix<double, 8, 8> Sch8 = M.transpose() * Ayy * M;
-    Eigen::Matrix<double, 8, 1> r8 = M.transpose() * (by - Ayy * y0);
+  // The cross-product constraints are satisfied by a point anywhere on the
+  // bearing LINE, behind the camera included. Low-parallax tracks (rotation-
+  // dominated handheld windows) triangulate there freely; each such ray then
+  // reads ~pi rad in the residual health below and biases [v0, g, ba]. A track
+  // behind (or implausibly close to) any of its cameras is not a triangulation:
+  // drop it from the solve, re-solve without it, and seed it at the median
+  // depth like the near-singular tracks.
+  Eigen::Matrix<double, 9, 1> y;
+  std::vector<Eigen::Vector3d> feats(F, Eigen::Vector3d::Zero());
+  for (int pass = 0;; ++pass) {
+    Eigen::Matrix<double, 9, 9> Sch = Ayy;
+    Eigen::Matrix<double, 9, 1> r = by;
     for (int f = 0; f < F; ++f) {
       if (!solvable[f])
         continue;
-      const Eigen::Matrix<double, 3, 8> AfyM = Afy[f] * M;
-      const Eigen::Vector3d bf0 = bf[f] - Afy[f] * y0;
-      Sch8.noalias() -= AfyM.transpose() * (Aff_inv[f] * AfyM);
-      r8.noalias() -= AfyM.transpose() * (Aff_inv[f] * bf0);
+      Sch.noalias() -= Afy[f].transpose() * (Aff_inv[f] * Afy[f]);
+      r.noalias() -= Afy[f].transpose() * (Aff_inv[f] * bf[f]);
     }
-    Eigen::LLT<Eigen::Matrix<double, 8, 8>> llt8(Sch8);
-    if (llt8.info() != Eigen::Success)
+    Eigen::LLT<Eigen::Matrix<double, 9, 9>> llt(Sch);
+    if (llt.info() != Eigen::Success)
       return false;
-    const Eigen::Matrix<double, 8, 1> y8 = llt8.solve(r8);
-    y = y0 + M * y8;
-    // renormalize the second-order tangent overshoot exactly onto the sphere
-    y.segment<3>(3) = calib.grav_mag * y.segment<3>(3).normalized();
+    y = llt.solve(r);
+    rep.g_mag = y.segment<3>(3).norm();
+    if (rep.g_mag < 1e-6)
+      return false;
+
+    // ---- constrained re-solve on the |g| = grav_mag sphere tangent ----
+    // Projecting only the direction after the fact breaks the seed's kinematic
+    // self-consistency (the |g| gap lands in the un-robustified IMU factors as a
+    // huge whitened residual and strands the micro-BA). Substitute
+    // g = g0 + B*delta (g0 = grav_mag * ghat, B = tangent basis) into the SAME
+    // normal equations and re-solve [v0, delta(2), ba] exactly.
+    {
+      const Eigen::Vector3d ghat = y.segment<3>(3) / rep.g_mag;
+      const Eigen::Vector3d g0 = calib.grav_mag * ghat;
+      // tangent basis via the least-aligned axis (the S2 parameterization rule)
+      int amin = 0;
+      for (int i = 1; i < 3; ++i)
+        if (std::abs(ghat(i)) < std::abs(ghat(amin)))
+          amin = i;
+      const Eigen::Vector3d b1 = (Eigen::Vector3d::Unit(amin) - ghat * ghat(amin)).normalized();
+      const Eigen::Vector3d b2 = ghat.cross(b1);
+      Eigen::Matrix<double, 9, 8> M = Eigen::Matrix<double, 9, 8>::Zero();
+      M.block<3, 3>(0, 0).setIdentity();
+      M.block<3, 1>(3, 3) = b1;
+      M.block<3, 1>(3, 4) = b2;
+      M.block<3, 3>(6, 5).setIdentity();
+      Eigen::Matrix<double, 9, 1> y0 = Eigen::Matrix<double, 9, 1>::Zero();
+      y0.segment<3>(3) = g0;
+
+      Eigen::Matrix<double, 8, 8> Sch8 = M.transpose() * Ayy * M;
+      Eigen::Matrix<double, 8, 1> r8 = M.transpose() * (by - Ayy * y0);
+      for (int f = 0; f < F; ++f) {
+        if (!solvable[f])
+          continue;
+        const Eigen::Matrix<double, 3, 8> AfyM = Afy[f] * M;
+        const Eigen::Vector3d bf0 = bf[f] - Afy[f] * y0;
+        Sch8.noalias() -= AfyM.transpose() * (Aff_inv[f] * AfyM);
+        r8.noalias() -= AfyM.transpose() * (Aff_inv[f] * bf0);
+      }
+      Eigen::LLT<Eigen::Matrix<double, 8, 8>> llt8(Sch8);
+      if (llt8.info() != Eigen::Success)
+        return false;
+      const Eigen::Matrix<double, 8, 1> y8 = llt8.solve(r8);
+      y = y0 + M * y8;
+      // renormalize the second-order tangent overshoot exactly onto the sphere
+      y.segment<3>(3) = calib.grav_mag * y.segment<3>(3).normalized();
+    }
+    for (int f = 0; f < F; ++f)
+      if (solvable[f])
+        feats[f] = Aff_inv[f] * (bf[f] - Afy[f] * y);
+    if (pass + 1 >= cfg.cheirality_passes)
+      break;
+    int dropped = 0;
+    for (int k = 0; k < N; ++k) {
+      const Eigen::Matrix3d R_GtoI_k = ov_core::quat_2_Rot(q[k]);
+      const Eigen::Vector3d pk = y.head<3>() * T[k] - 0.5 * y.segment<3>(3) * T[k] * T[k] + S[k] + JS[k] * y.tail<3>();
+      for (const CloneObs &o : win.obs[k]) {
+        const int f = (int)o.feat_id;
+        if (!solvable[f])
+          continue;
+        const CamCalib &kc = calib.cams[(size_t)o.cam];
+        const Eigen::Vector3d pc = R_IC[(size_t)o.cam] * R_GtoI_k * (feats[f] - pk) + kc.p_IinC;
+        if (pc.dot(o.bearing) < cfg.min_feature_depth) {
+          solvable[f] = 0;
+          ++dropped;
+        }
+      }
+    }
+    rep.feats_behind += dropped;
+    if (dropped == 0)
+      break;
   }
+
+  // health on the (final) unconstrained gravity: the |g| deviation is the metric
+  if (std::abs(rep.g_mag - calib.grav_mag) > cfg.max_g_mag_dev * calib.grav_mag)
+    return false;
   const Eigen::Vector3d v0 = y.head<3>(), g = y.segment<3>(3), ba = y.tail<3>();
 
   rep.ba_mag = ba.norm();
@@ -390,16 +431,11 @@ bool LinearSeed::seed_window(WindowData &win, const SharedCalib &calib, const Ei
   auto V_at = [&](int k) { return Eigen::Vector3d(V[k] + JV[k] * ba); };
   auto p_at = [&](int k) { return Eigen::Vector3d(v0 * T[k] - 0.5 * g * T[k] * T[k] + S_at(k)); };
 
-  // ---- back-substitution + depth stats + fallback ----
-  std::vector<Eigen::Vector3d> feats(F, Eigen::Vector3d::Zero());
+  // ---- depth stats + fallback (the solved tracks were back-substituted above) ----
   std::vector<double> depths;
   depths.reserve(F);
-  for (int f = 0; f < F; ++f) {
-    if (!solvable[f])
-      continue;
-    feats[f] = Aff_inv[f] * (bf[f] - Afy[f] * y);
-    rep.feats_solved++;
-  }
+  for (int f = 0; f < F; ++f)
+    rep.feats_solved += solvable[f];
   std::vector<char> depth_ok(F, 0);
   for (int k = 0; k < N; ++k) {
     const Eigen::Matrix3d R_GtoI_k = ov_core::quat_2_Rot(q[k]);
@@ -444,6 +480,7 @@ bool LinearSeed::seed_window(WindowData &win, const SharedCalib &calib, const Ei
   {
     double sum = 0.0;
     int n = 0;
+    std::vector<double> all_resid;
     for (int k = 0; k < N; ++k) {
       const Eigen::Matrix3d R_GtoI_k = ov_core::quat_2_Rot(q[k]);
       const Eigen::Vector3d pk = p_at(k);
@@ -454,13 +491,17 @@ bool LinearSeed::seed_window(WindowData &win, const SharedCalib &calib, const Ei
         const Eigen::Vector3d pc = R_IC[(size_t)o.cam] * R_GtoI_k * (feats[o.feat_id] - pk) + kc.p_IinC;
         if (pc.norm() < 1e-9)
           continue;
-        sum += std::acos(std::min(1.0, std::max(-1.0, pc.normalized().dot(o.bearing))));
+        const double a = std::acos(std::min(1.0, std::max(-1.0, pc.normalized().dot(o.bearing))));
+        sum += a;
+        all_resid.push_back(a);
         ++n;
       }
     }
     if (n == 0)
       return false;
     rep.mean_ang_resid = sum / n;
+    std::nth_element(all_resid.begin(), all_resid.begin() + all_resid.size() / 2, all_resid.end());
+    rep.median_ang_resid = all_resid[all_resid.size() / 2];
     // Depth-invariant primary gate; the angular gate remains a far-scene
     // backstop. The metric gate grows with the drift-budget ENVELOPE
     // (gate(T) = strict + eps_eff*g*T^2/4, see LinearSeedConfig): an

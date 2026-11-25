@@ -254,6 +254,76 @@ int main() {
           "F1-gravity: BA changed configured norm");
   }
 
+  // The linear seed triangulates with cross-product constraints, which a point
+  // anywhere on a bearing LINE satisfies -- behind the camera included, where
+  // every ray then reads ~pi rad of angular residual. Low-parallax tracks in
+  // handheld, rotation-dominated windows land there (KLT drift beats the
+  // parallax); before the cheirality pass they rejected every window of a live
+  // D455 session whose median residual was healthy. Tracks whose rays all pass
+  // through one point BEHIND the cameras satisfy the line model exactly, so the
+  // single solve places them there by construction.
+  {
+    WindowData w = synth::make_window(tr, 0.4, 3.0, 20.0, 800.0, 42, 0.5, 0.0);
+    synth::Trajectory tj;
+    tj.phase = 0.13 * 0.4; // make_window's trajectory
+    const Eigen::Matrix3d R_ItoC = ov_core::quat_2_Rot(tr.q_ItoC);
+    const double t0 = w.clone_times.front() - w.td_ref[0] + tr.td; // imaging time of clone 0
+    std::vector<Eigen::Vector3d> behind;
+    for (int i = 0; i < 30; ++i) {
+      const Eigen::Vector3d b = Eigen::Vector3d((i % 6 - 2.5) * 0.12, (i / 6 - 2.0) * 0.12, 1.0).normalized();
+      behind.push_back(tj.p_of(t0) + tj.R_of(t0).transpose() * (R_ItoC.transpose() * (-(4.0 + 0.5 * (i % 7)) * b - tr.p_IinC)));
+    }
+    std::mt19937 rng(11);
+    std::normal_distribution<double> nrm(0.0, 1.0);
+    const size_t first = w.num_feats;
+    for (size_t k = 0; k < w.clone_times.size(); ++k) {
+      const double ti = w.clone_times[k] - w.td_ref[0] + tr.td;
+      for (size_t i = 0; i < behind.size(); ++i) {
+        const Eigen::Vector3d pc = R_ItoC * (tj.R_of(ti) * (behind[i] - tj.p_of(ti))) + tr.p_IinC;
+        if (pc(2) > -0.4)
+          continue;
+        const Eigen::Vector3d ray = -pc; // the forward ray through the point behind
+        const Eigen::Vector2d uv(tr.cam(0) * ray(0) / ray(2) + tr.cam(2), tr.cam(1) * ray(1) / ray(2) + tr.cam(3));
+        if (uv(0) < 10 || uv(0) > tr.img_w - 10 || uv(1) < 10 || uv(1) > tr.img_h - 10)
+          continue;
+        CloneObs o;
+        o.feat_id = first + i;
+        o.uv = uv + 0.5 * Eigen::Vector2d(nrm(rng), nrm(rng));
+        o.u_frac = uv(1) / tr.img_h - 0.5;
+        o.bearing = Eigen::Vector3d((o.uv(0) - tr.cam(2)) / tr.cam(0), (o.uv(1) - tr.cam(3)) / tr.cam(1), 1.0).normalized();
+        w.obs[k].push_back(o);
+      }
+    }
+    w.num_feats = first + behind.size();
+    const SharedCalib c = make_seed_calib(tr);
+    LinearSeedConfig single;
+    single.cheirality_passes = 1; // one solve, no cheirality pass: the behavior that rejected those windows
+    WindowData ws = w;
+    LinearSeedReport rs, rc;
+    const bool single_ok = LinearSeed::seed_window(ws, c, 1.2 * tr.bg, rs, single);
+    const bool ok = LinearSeed::seed_window(w, c, 1.2 * tr.bg, rc);
+    std::printf("[F1-cheirality] one solve: %s, mean %.1f mrad (median %.1f); with the pass: %s, mean %.1f mrad (median %.1f), "
+                "%d tracks behind a camera, %d fallback of %d\n",
+                single_ok ? "seeded" : "REJECTED", 1e3 * rs.mean_ang_resid, 1e3 * rs.median_ang_resid, ok ? "seeded" : "REJECTED",
+                1e3 * rc.mean_ang_resid, 1e3 * rc.median_ang_resid, rc.feats_behind, rc.feats_fallback, (int)w.num_feats);
+    CHECK(!single_ok && rs.mean_ang_resid > 10.0 * rs.median_ang_resid,
+          "F1-cheirality: the construction no longer exercises the flaw (mean %.1f vs median %.1f mrad)", 1e3 * rs.mean_ang_resid,
+          1e3 * rs.median_ang_resid);
+    CHECK(ok, "F1-cheirality: tracks behind a camera rejected the window");
+    CHECK(rc.feats_behind >= 25, "F1-cheirality: only %d of 30 tracks found behind a camera", rc.feats_behind);
+    CHECK(rc.mean_ang_resid < 3.0 * rc.median_ang_resid && rc.mean_ang_resid < 0.035,
+          "F1-cheirality: residual still poisoned (mean %.1f, median %.1f mrad)", 1e3 * rc.mean_ang_resid, 1e3 * rc.median_ang_resid);
+    CHECK(std::acos(std::min(1.0, w.seed_grav.normalized().dot((tj.R_of(t0) * tr.g_W).normalized()))) * 180.0 / M_PI < 3.0,
+          "F1-cheirality: gravity seed degraded");
+    const Eigen::Matrix3d R_IC = ov_core::quat_2_Rot(c.cams[0].q_ItoC); // the frame the seed works in
+    for (size_t i = first; i < w.num_feats; ++i)
+      for (size_t k = 0; k < w.clone_times.size(); ++k)
+        for (const CloneObs &o : w.obs[k])
+          if (o.feat_id == i)
+            CHECK((R_IC * ov_core::quat_2_Rot(w.seed_q[k]) * (w.seed_feats[i] - w.seed_p[k]) + c.cams[0].p_IinC).dot(o.bearing) > 0.0,
+                  "F1-cheirality: track %zu seeded behind clone %zu", i, k);
+  }
+
   // The bias presolve must use the same raw-sensor bias convention and
   // intrinsic model as the ACI seed. Two cameras observe different optical
   // instants on merged clones; their current td values differ from td_ref.
