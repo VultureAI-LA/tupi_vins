@@ -15,11 +15,15 @@ streams over loopback TCP and zstudio connects as the normal user:
 Wire format (little-endian), one record per message::
 
     header  "ZD45", u8 type, u8 stream, u16 flags, u32 payload bytes, u32 0, f64 stamp [s]
-    0 HELLO  UTF-8 JSON describing the device and streams
+    0 HELLO  UTF-8 JSON: the device, the settings in use, what it "offers", and
+             "config_error" when a CONFIG request could not be applied
     1 IMAGE  u32 width, height, channels, exposure [us] (0 unknown); pixels (mono8/rgb8)
     2 INFO   u32 width, height, rs2_distortion, 0; f64 fx fy cx cy; f64 coeffs[5]
-    3 IMU    f64 gyro xyz [rad/s], accel xyz [m/s^2] at the gyro rate
+    3 IMU    f64 gyro xyz [rad/s], accel xyz [m/s^2]; "interpolate": at the gyro rate,
+             "copy": every gyro and accelerometer sample (HELLO "imu_method")
     4 EXTR   f64 R[9] row-major, t[3]: p_camera = R p_imu + t [m]
+    5 CONFIG zstudio -> bridge: UTF-8 bridge options (``SourceSettings.d455_bridge_args``);
+             the bridge restarts streaming with them and answers with a new HELLO
 
 Streams: 0 left IR (infra1), 1 right IR (infra2), 2 RGB. IMAGE flag bit 0: the
 stamp is the exposure center (manual exposure: frame timestamp - exposure/2;
@@ -49,10 +53,13 @@ DEFAULT_PORT = 47455
 MAGIC = b"ZD45"
 HEADER = struct.Struct("<4sBBHIId")
 MAX_PAYLOAD = 64 << 20
-HELLO, IMAGE, INFO, IMU, EXTRINSICS = range(5)
+HELLO, IMAGE, INFO, IMU, EXTRINSICS, CONFIG = range(6)
 FLAG_EXPOSURE_CENTER = 1
 FLAG_RECTIFIED = 2
 MIN_IMU_HZ = 200.0
+# What a D455 offers (the bridge's HELLO "offers" replaces these once connected).
+GYRO_RATES = (200, 400)
+ACCEL_RATES = (100, 200)
 
 # zstudio "topics" for this transport and the realsense-ros names used in bags.
 STREAMS = {"d455://infra1": 0, "d455://infra2": 1, "d455://color": 2}
@@ -174,36 +181,47 @@ class BridgeConnection:
         self.sock.settimeout(0.2)
         self._buffer = bytearray()
 
-    def _read(self, count, interrupted):
+    def _fill(self, count, interrupted):
+        """Buffer at least ``count`` bytes; False when the bridge closed or ``interrupted()``."""
         while len(self._buffer) < count:
             if interrupted():
-                return None
+                return False
             try:
                 chunk = self.sock.recv(max(count - len(self._buffer), 1 << 20))
             except socket.timeout:
                 continue
             if not chunk:
-                return None
+                return False
             self._buffer.extend(chunk)
-        data = bytes(self._buffer[:count])
-        del self._buffer[:count]
-        return data
+        return True
 
     def records(self, interrupted=lambda: False):
-        """Decoded records until the bridge disconnects or ``interrupted()``."""
+        """Decoded records until the bridge disconnects or ``interrupted()``.
+
+        A record is consumed only once it is complete, so an interrupted call can
+        be resumed by calling ``records()`` again on the same connection.
+        """
         while True:
-            header = self._read(HEADER.size, interrupted)
-            if header is None:
+            if not self._fill(HEADER.size, interrupted):
                 return
-            magic, kind, stream, flags, length, _, stamp = HEADER.unpack(header)
+            magic, kind, stream, flags, length, _, stamp = HEADER.unpack_from(self._buffer)
             if magic != MAGIC or length > MAX_PAYLOAD:
                 raise ValueError("unexpected data on the D455 bridge port")
-            payload = self._read(length, interrupted)
-            if payload is None:
+            if not self._fill(HEADER.size + length, interrupted):
                 return
+            payload = bytes(self._buffer[HEADER.size : HEADER.size + length])
+            del self._buffer[: HEADER.size + length]
             record = decode(kind, stream, flags, stamp, payload)
             if record is not None:
                 yield record
+
+    def send_config(self, args):
+        """Ask the bridge to stream with ``args`` (its command-line options).
+
+        A bridge that predates CONFIG (HELLO without ``"config": true``) ignores it.
+        """
+        payload = " ".join(str(arg) for arg in args).encode("utf-8")
+        self.sock.sendall(HEADER.pack(MAGIC, CONFIG, 0, 0, len(payload), 0, 0.0) + payload)
 
     def close(self):
         self.sock.close()

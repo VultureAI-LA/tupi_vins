@@ -93,6 +93,14 @@ if (BUILD_TESTING)
     # Checks the D455 bridge's RGB rectifier against OpenCV (header-only, no librealsense).
     add_executable(zstudio_rectify_tool d455_bridge/tests/rectify_tool.cpp)
     target_compile_features(zstudio_rectify_tool PRIVATE cxx_std_14)
+    # The D455 bridge's RGB brightness control law against simulated sensors.
+    add_executable(zstudio_brightness_test d455_bridge/tests/brightness_test.cpp)
+    target_compile_features(zstudio_brightness_test PRIVATE cxx_std_14)
+    add_test(NAME zstudio_d455_brightness COMMAND zstudio_brightness_test)
+    # The D455 bridge's gyroscope + accelerometer pairing (interpolate / copy).
+    add_executable(zstudio_imu_merge_test d455_bridge/tests/imu_merge_test.cpp)
+    target_compile_features(zstudio_imu_merge_test PRIVATE cxx_std_14)
+    add_test(NAME zstudio_d455_imu_merge COMMAND zstudio_imu_merge_test)
     add_test(NAME zstudio_contracts COMMAND ${Python3_EXECUTABLE} -m unittest discover
         -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_*.py")
     set_tests_properties(zstudio_contracts PROPERTIES

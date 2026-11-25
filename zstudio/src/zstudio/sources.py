@@ -36,10 +36,53 @@ class SourceSettings:
     extra_cameras: list = field(default_factory=list)
     reliable_images: bool = False
     bridge_port: int = 47455
+    # D455 (direct): what zstudio asks zstudio_d455_bridge to stream when it
+    # connects (d455_bridge_args). The cameras follow the camera topics.
+    d455_gyro_hz: int = 400
+    d455_accel_hz: int = 200
+    d455_imu_method: str = "interpolate"  # or "copy" (realsense-ros unite_imu_method)
+    d455_exposure: str = "auto-gain"  # "fixed", or "camera" (the camera's auto-exposure)
+    d455_exposure_ms: float = 10.0
+    d455_max_exposure_ms: float = 20.0
+    d455_gain: int = -1  # fixed exposure only; -1 keeps the camera's gain
 
     @property
     def is_ros(self):
         return self.transport in ("ROS 2", "ROS 1")
+
+    def d455_bridge_args(self):
+        """zstudio_d455_bridge options for these settings (its runtime CONFIG request)."""
+        if self.d455_imu_method not in ("interpolate", "copy"):
+            raise ValueError("The IMU sampling method is interpolate or copy.")
+        if self.d455_exposure not in ("auto-gain", "fixed", "camera"):
+            raise ValueError("Exposure is auto-gain, fixed or camera.")
+        if min(int(self.d455_gyro_hz), int(self.d455_accel_hz)) <= 0:
+            raise ValueError("IMU rates must be positive.")
+        topics = {cam["image_topic"] for cam in self.camera_sources()}
+        args = [
+            "--gyro-fps", str(int(self.d455_gyro_hz)),
+            "--accel-fps", str(int(self.d455_accel_hz)),
+            "--imu-method", self.d455_imu_method,
+        ]
+        if topics & {"d455://infra1", "d455://infra2"}:
+            args.append("--ir")
+        if "d455://color" not in topics:
+            args.append("--no-color")
+        if self.d455_exposure == "camera":
+            return args + ["--auto-exposure"]
+        exposure = float(self.d455_exposure_ms)
+        if not 0.0 < exposure <= 33.3:
+            raise ValueError("Exposure must be between 0 and 33 ms (one frame at 30 fps).")
+        args += ["--exposure-ms", f"{exposure:g}"]
+        if self.d455_exposure == "fixed":
+            args.append("--fixed-exposure")
+            if int(self.d455_gain) >= 0:
+                args += ["--gain", str(int(self.d455_gain))]
+            return args
+        longest = float(self.d455_max_exposure_ms)
+        if not exposure <= longest <= 33.3:
+            raise ValueError("The longest exposure must be between the exposure and 33 ms.")
+        return args + ["--max-exposure-ms", f"{longest:g}"]
 
     def camera_sources(self):
         keys = (
@@ -423,14 +466,32 @@ class RosSource(QThread):
 
     def _d455_stream(self, connection, streams, d455):
         log, announced, stamp_kind = self.live_log, False, {}
+        configured = False  # this connection's CONFIG request has been sent
         for record in connection.records(self.isInterruptionRequested):
             try:
                 log.append(record)
                 if isinstance(record, d455.Hello):
                     device = record.device
+                    if not configured:
+                        configured = True
+                        if device.get("config"):
+                            # The bridge restarts streaming with these and says hello again.
+                            connection.send_config(self.settings.d455_bridge_args())
+                        else:
+                            self.problem.emit(
+                                "This zstudio_d455_bridge cannot take settings from zstudio; it "
+                                "streams with its command-line options. Update and restart it to "
+                                "apply the camera and IMU settings chosen in Connect."
+                            )
+                    if device.get("config_error"):
+                        self.problem.emit(
+                            "The D455 kept its previous settings: " + str(device["config_error"])
+                        )
                     imu = (
                         f" · IMU {device['imu_hz']} Hz" if device.get("imu") else " · no IMU"
                     )
+                    if device.get("imu_method"):
+                        imu += f" ({device['imu_method']})"
                     self.state.emit(
                         f"Connected · {device.get('name', 'RealSense')} {device.get('serial', '')}"
                         f" · firmware {device.get('firmware', '?')}{imu}"

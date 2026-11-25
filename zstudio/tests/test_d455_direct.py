@@ -183,6 +183,38 @@ class Protocol(unittest.TestCase):
         self.assertIsNone(d455.decode(99, 0, 0, 0.0, b"future"))
 
 
+class ResumableRecords(unittest.TestCase):
+    def test_an_interrupted_read_resumes_without_losing_sync(self):
+        data = b"".join(stream_records(seconds=0.3))
+
+        class Chunks:  # a socket delivering small chunks: records span many reads
+            def __init__(self):
+                self.pos = 0
+
+            def recv(self, size):
+                chunk = data[self.pos : self.pos + min(size, 7000)]
+                self.pos += len(chunk)
+                return chunk
+
+        def connection():
+            conn = d455.BridgeConnection.__new__(d455.BridgeConnection)
+            conn.sock, conn._buffer = Chunks(), bytearray()
+            return conn
+
+        whole = list(connection().records())
+        conn, checks = connection(), [0]
+
+        def interrupted():  # stops inside a large IMAGE payload
+            checks[0] += 1
+            return checks[0] == 40
+
+        first = list(conn.records(interrupted))
+        rest = list(conn.records())
+        self.assertLess(len(first), len(whole))
+        self.assertEqual(len(first) + len(rest), len(whole))
+        self.assertEqual([type(r).__name__ for r in first + rest], [type(r).__name__ for r in whole])
+
+
 class Subscriptions(unittest.TestCase):
     def test_bounded_subscription_drops_oldest_images_never_imu(self):
         sub = d455.Subscription(max_images=2)
@@ -525,6 +557,115 @@ class DialogTest(unittest.TestCase):
         dialog.transport.setCurrentText("D455 (direct)")
         self.assertEqual(dialog.settings().image_topic, "d455://color")
         dispose(dialog)
+
+
+class ConfigBridge:
+    """A bridge that takes settings: says hello, records zstudio's CONFIG, answers."""
+
+    def __init__(self, hello, reply=None, wait=3.0):
+        self.hello, self.reply, self.wait = hello, reply, wait
+        self.received = []
+        self.done = threading.Event()
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.port = self.server.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    @staticmethod
+    def _recv(sock, size):
+        data = b""
+        while len(data) < size:
+            chunk = sock.recv(size - len(data))
+            if not chunk:
+                raise OSError("closed")
+            data += chunk
+        return data
+
+    def _serve(self):
+        client, _ = self.server.accept()
+        client.settimeout(self.wait)
+        try:
+            client.sendall(message(d455.HELLO, 0, 0, 0.0, json.dumps(self.hello).encode()))
+            magic, kind, _stream, _flags, length, _, _stamp = d455.HEADER.unpack(
+                self._recv(client, d455.HEADER.size)
+            )
+            payload = self._recv(client, length).decode() if length else ""
+            self.received.append((magic, kind, payload))
+            if self.reply is not None:
+                client.sendall(message(d455.HELLO, 0, 0, 0.0, json.dumps(self.reply).encode()))
+            time.sleep(0.5)
+        except OSError:
+            pass
+        finally:
+            self.done.set()
+            client.close()
+            self.server.close()
+
+
+class BridgeSettings(unittest.TestCase):
+    """zstudio sends its camera/IMU settings to the bridge each time it connects."""
+
+    def _run_source(self, bridge, settings):
+        from PyQt5.QtCore import QCoreApplication
+        from zstudio.sources import RosSource
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        source = RosSource(settings)
+        problems = []
+        source.problem.connect(problems.append)
+        source.start()
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and not bridge.done.is_set():
+            app.processEvents()
+            time.sleep(0.02)
+        for _ in range(20):
+            app.processEvents()
+            time.sleep(0.01)
+        source.requestInterruption()
+        self.assertTrue(source.wait(5000))
+        app.processEvents()
+        return problems
+
+    def _settings(self, port, **overrides):
+        from zstudio.sources import SourceSettings
+
+        profile = json.loads((HERE.parent / "config" / "d455_direct.json").read_text())
+        return SourceSettings(**{**profile, "bridge_port": port, **overrides})
+
+    def test_bridge_args_cover_every_mode(self):
+        from zstudio.sources import SourceSettings
+
+        settings = self._settings(1, d455_exposure="auto-gain", d455_max_exposure_ms=25.0)
+        self.assertEqual(settings.d455_bridge_args()[-2:], ["--max-exposure-ms", "25"])
+        with self.assertRaises(ValueError):
+            self._settings(1, d455_imu_method="none").d455_bridge_args()
+        with self.assertRaises(ValueError):
+            self._settings(1, d455_exposure_ms=40.0).d455_bridge_args()
+        with self.assertRaises(ValueError):
+            self._settings(1, d455_max_exposure_ms=5.0).d455_bridge_args()  # below the exposure
+        self.assertEqual(SourceSettings().d455_imu_method, "interpolate")
+
+    def test_settings_reach_the_bridge_on_connect(self):
+        bridge = ConfigBridge(
+            {"name": "Intel RealSense D455", "config": True, "imu": True, "imu_hz": 400},
+            reply={"name": "Intel RealSense D455", "config": True, "imu": True, "imu_hz": 400,
+                   "config_error": "the gyro runs at 100 Hz here"},
+        )
+        settings = self._settings(bridge.port, d455_gyro_hz=200, d455_imu_method="copy")
+        problems = self._run_source(bridge, settings)
+        self.assertEqual(len(bridge.received), 1, "one CONFIG per connection")
+        magic, kind, payload = bridge.received[0]
+        self.assertEqual((magic, kind), (d455.MAGIC, d455.CONFIG))
+        self.assertEqual(payload, " ".join(settings.d455_bridge_args()))
+        self.assertTrue(any("kept its previous settings" in p for p in problems), problems)
+
+    def test_a_bridge_without_settings_support_is_explained(self):
+        bridge = ConfigBridge({"name": "Intel RealSense D455", "imu": True, "imu_hz": 400}, wait=1.0)
+        problems = self._run_source(bridge, self._settings(bridge.port))
+        self.assertEqual(bridge.received, [], "nothing is sent to a bridge that cannot take it")
+        self.assertTrue(any("cannot take settings" in p for p in problems), problems)
 
 
 class WindowIntegration(unittest.TestCase):

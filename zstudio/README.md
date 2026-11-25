@@ -219,15 +219,27 @@ sudo zstudio_d455_bridge          # RGB 640x480 @ 30 + IMU 400 Hz (--help, --lis
 zstudio --connect ~/.local/share/zstudio/config/d455_direct.json
 ```
 
-* **IMU.** The gyro sets the rate (`--gyro-fps 400`, at least 200 Hz); the
-  accelerometer (`--accel-fps 200`) is linearly interpolated to each gyro
-  stamp, like the ROS combined profile. A missing or slower IMU is an error.
-* **Exposure.** Manual 10 ms on RGB and IR with auto-exposure priority off, as
-  the ROS D455 profile (`d455_launch.py`) sets it: little motion blur and a
-  constant camera–IMU offset. The frame timestamp marks the end of exposure,
-  so stamps are moved to the exposure center (`stamp - exposure/2`, the
-  relation the ROS bridge measured from metadata). `--exposure-ms` changes it;
-  `--auto-exposure` keeps uncentered frame timestamps.
+* **IMU.** Gyroscope 200 or 400 Hz (at least 200), accelerometer 100 or 200 Hz,
+  combined one of two ways, as realsense-ros's `unite_imu_method`:
+  *interpolate* (default) gives one sample per gyroscope stamp with the
+  accelerometer linearly interpolated to it, an evenly spaced stream at the
+  gyro rate; *copy* gives every gyroscope and accelerometer sample, each with
+  the other sensor's latest value (gyro + accelerometer rate, uneven).
+  `imu_merge.h` holds both, unit tested with interleaved streams
+  (`--gyro-fps`, `--accel-fps`, `--imu-method`). A missing or slower IMU is
+  an error.
+* **Exposure.** The camera's auto-exposure stays off: at 30 fps it lets RGB
+  exposure grow to a whole frame (33 ms) and smears motion. RGB starts at
+  10 ms and the bridge keeps the image bright itself (`brightness.h`): gain
+  first, then exposure up to `--max-exposure-ms` (20 ms); a brighter scene
+  undoes that in reverse. Brightness matters as much as blur: replaying a
+  recorded session with its frames at a third of their brightness made the
+  estimate drift 2.3 m at rest instead of 6 mm, because noise in the dark
+  frames defeats the stillness check. The bridge prints the RGB exposure, gain
+  and image level every 10 s. Stamps are moved to the exposure center
+  (`stamp - exposure/2`, the relation the ROS bridge measured from metadata).
+  `--fixed-exposure` or `--gain` hold RGB fixed; `--auto-exposure` hands
+  exposure back to the camera (uncentered stamps).
 * **RGB** is rectified once in the bridge with its full plumb_bob model,
   exactly as `ov_zcalib_realsense_bridge` does
   (`initUndistortRectifyMap(K, D, I, K)`; checked against OpenCV in
