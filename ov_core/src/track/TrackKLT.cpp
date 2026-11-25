@@ -21,6 +21,7 @@
  */
 
 #include "TrackKLT.h"
+#include <cassert>
 
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"

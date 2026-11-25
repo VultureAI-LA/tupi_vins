@@ -21,6 +21,7 @@
  */
 
 #include "ROSVisualizerHelper.h"
+#include <cassert>
 
 #include "core/VioManager.h"
 #include "sim/Simulator.h"

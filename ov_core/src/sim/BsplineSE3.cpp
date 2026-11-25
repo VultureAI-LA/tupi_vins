@@ -22,6 +22,8 @@
 
 #include "BsplineSE3.h"
 
+#include <cassert>
+
 using namespace ov_core;
 
 void BsplineSE3::feed_trajectory(std::vector<Eigen::VectorXd> traj_points) {

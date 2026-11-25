@@ -24,6 +24,7 @@
 #define OV_TYPE_TYPE_IMU_H
 
 #include "PoseJPL.h"
+#include <cassert>
 #include "utils/quat_ops.h"
 
 namespace ov_type {

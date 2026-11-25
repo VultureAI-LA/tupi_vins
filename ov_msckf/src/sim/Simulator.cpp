@@ -21,6 +21,7 @@
  */
 
 #include "Simulator.h"
+#include <cassert>
 
 #include <unistd.h> // sleep() -- used to arrive transitively via boost headers
 

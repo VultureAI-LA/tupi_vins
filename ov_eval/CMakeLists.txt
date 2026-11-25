@@ -3,6 +3,10 @@ project(ov_eval)
 
 # Include libraries
 find_package(Eigen3 REQUIRED)
+# Eigen 5 exports only the Eigen3::Eigen target, not EIGEN3_INCLUDE_DIR
+if (NOT EIGEN3_INCLUDE_DIR AND TARGET Eigen3::Eigen)
+    get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+endif ()
 find_package(Boost REQUIRED COMPONENTS system filesystem thread date_time)
 
 # check if we have our python libs files (will search for python3 then python2 installs)

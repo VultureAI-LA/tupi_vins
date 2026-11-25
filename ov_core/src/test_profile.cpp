@@ -21,6 +21,7 @@
  */
 
 #include <cmath>
+#include <cassert>
 #include <sstream>
 #include <unistd.h>
 #include <vector>

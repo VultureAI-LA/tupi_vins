@@ -24,6 +24,7 @@
 #define OV_TYPE_TYPE_BASE_H
 
 #include <Eigen/Eigen>
+#include <cassert>
 #include <memory>
 
 namespace ov_type {

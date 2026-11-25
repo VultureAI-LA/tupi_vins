@@ -21,6 +21,7 @@
  */
 
 #include "DynamicInitializer.h"
+#include <cassert>
 #include "ConditionalPhysicalWarm.h"
 #include "GravityAlignment.h"
 #include "init/PhysicalResetWindow.h"

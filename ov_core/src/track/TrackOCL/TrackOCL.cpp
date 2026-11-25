@@ -24,6 +24,7 @@
  // ZNCC epipolar stereo matching, and IMU-aided KLT seeding.
 
 #include "TrackOCL.h"
+#include <cassert>
 
 #include <algorithm>
 #include <cmath>

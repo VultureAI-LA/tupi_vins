@@ -20,6 +20,7 @@
  */
 
 #include "AlignTrajectory.h"
+#include <cassert>
 
 using namespace ov_eval;
 

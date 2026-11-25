@@ -24,6 +24,7 @@
 #define OV_TYPE_TYPE_JPLQUAT_H
 
 #include "Type.h"
+#include <cassert>
 #include "utils/quat_ops.h"
 
 namespace ov_type {

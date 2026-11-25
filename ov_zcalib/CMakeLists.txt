@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 # ov_zcalib: the targetless in-flight visual-inertial calibrator (upstream-OpenVINS
 # layout, minimal instrumentation). Built behind OV_BUILD_CALIB; the server's
 # --calibrate mode links ov_zcalib_lib, and the ov_zcalibrate CLI is the host
@@ -11,6 +17,10 @@ cmake_minimum_required(VERSION 3.5)
 project(ov_zcalib)
 
 find_package(Eigen3 REQUIRED)
+# Eigen 5 exports only the Eigen3::Eigen target, not EIGEN3_INCLUDE_DIR
+if (NOT EIGEN3_INCLUDE_DIR AND TARGET Eigen3::Eigen)
+    get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+endif ()
 include(GNUInstallDirs)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../ov_core/cmake/EigenAbi.cmake)
 
@@ -178,8 +188,8 @@ endif ()
 add_executable(ov_zcalibrate src/run_calibrate.cpp)
 target_link_libraries(ov_zcalibrate ov_zcalib_lib)
 if (ZCALIB_ROS_VERSION EQUAL 0)
-    set_target_properties(ov_zcalib_lib PROPERTIES INSTALL_RPATH "$ORIGIN")
-    set_target_properties(ov_zcalibrate PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    set_target_properties(ov_zcalib_lib PROPERTIES INSTALL_RPATH "${OV_ORIGIN}")
+    set_target_properties(ov_zcalibrate PROPERTIES INSTALL_RPATH "${OV_ORIGIN}/../${CMAKE_INSTALL_LIBDIR}")
     install(TARGETS ov_zcalibrate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 else ()
     install(TARGETS ov_zcalibrate RUNTIME DESTINATION lib/${PROJECT_NAME})
@@ -209,7 +219,7 @@ if (NOT DISABLE_TRACK_KLT)
     target_include_directories(ov_zcalib_track PRIVATE ${OpenCV_INCLUDE_DIRS})
     target_link_libraries(ov_zcalib_track ov_zcalib_lib ${OpenCV_LIBRARIES})
     if (ZCALIB_ROS_VERSION EQUAL 0)
-        set_target_properties(ov_zcalib_track PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+        set_target_properties(ov_zcalib_track PROPERTIES INSTALL_RPATH "${OV_ORIGIN}/../${CMAKE_INSTALL_LIBDIR}")
         install(TARGETS ov_zcalib_track RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     else ()
         if (ZCALIB_ROS_VERSION EQUAL 2)

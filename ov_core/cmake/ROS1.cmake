@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 cmake_minimum_required(VERSION 3.5)
 
 # Find ROS build system
@@ -100,7 +106,7 @@ install(TARGETS ov_core_lib
 )
 if (OV_MODAL_FLOW_HOST)
     # The harness library is installed beside ov_core_lib; find it without LD_LIBRARY_PATH.
-    set_property(TARGET ov_core_lib APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    set_property(TARGET ov_core_lib APPEND PROPERTY INSTALL_RPATH "${OV_ORIGIN}")
     ov_modal_flow_host_install(${CATKIN_PACKAGE_LIB_DESTINATION} ${CATKIN_PACKAGE_BIN_DESTINATION}
             ${CATKIN_GLOBAL_INCLUDE_DESTINATION})
 endif ()

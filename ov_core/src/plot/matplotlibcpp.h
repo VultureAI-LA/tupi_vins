@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <array>
 #include <cstdint> // <cstdint> requires c++11 support
 #include <functional>

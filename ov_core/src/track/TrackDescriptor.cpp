@@ -21,6 +21,7 @@
  */
 
 #include "TrackDescriptor.h"
+#include <cassert>
 
 #include <opencv2/features2d.hpp>
 

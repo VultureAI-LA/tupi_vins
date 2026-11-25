@@ -21,6 +21,7 @@
  */
 
 #include "StaticInitializer.h"
+#include <cassert>
 
 #include <cstdint>
 #include <cstring>

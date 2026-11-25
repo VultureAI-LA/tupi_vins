@@ -24,6 +24,7 @@
 #define OV_CORE_GRIDER_GRID_H
 
 #include <Eigen/Eigen>
+#include <cassert>
 #include <functional>
 #include <iostream>
 #include <vector>

@@ -21,6 +21,7 @@
  */
 
 #include "TrackAruco.h"
+#include <cassert>
 
 #include "cam/CamBase.h"
 #include "feat/Feature.h"

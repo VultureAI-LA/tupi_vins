@@ -21,6 +21,7 @@
  */
 
 #include "Propagator.h"
+#include <cassert>
 
 #include <algorithm>
 #include <cstdint>

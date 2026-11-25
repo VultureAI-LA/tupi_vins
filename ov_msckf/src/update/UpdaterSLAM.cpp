@@ -21,6 +21,7 @@
  */
 
 #include "UpdaterSLAM.h"
+#include <cassert>
 
 #include "UpdaterHelper.h"
 #include "LegacyExposure.h"

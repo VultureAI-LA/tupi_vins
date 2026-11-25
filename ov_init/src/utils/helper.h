@@ -24,6 +24,7 @@
 #define OV_INIT_HELPER
 
 #include "cpi/CpiV1.h"
+#include <cassert>
 #include "types/IMU.h"
 #include "utils/sensor_data.h"
 

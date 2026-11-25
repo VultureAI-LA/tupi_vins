@@ -21,6 +21,7 @@
  */
 
 #include "StateHelper.h"
+#include <cassert>
 
 #include "state/State.h"
 

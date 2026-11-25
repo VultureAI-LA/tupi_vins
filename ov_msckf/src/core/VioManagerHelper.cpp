@@ -21,6 +21,7 @@
  */
 
 #include "VioManager.h"
+#include <cassert>
 
 #include <cmath>
 #include <condition_variable>

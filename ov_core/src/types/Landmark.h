@@ -24,6 +24,7 @@
 #define OV_TYPE_TYPE_LANDMARK_H
 
 #include "LandmarkRepresentation.h"
+#include <cassert>
 #include "Vec.h"
 #include "utils/colors.h"
 #include "utils/print.h"

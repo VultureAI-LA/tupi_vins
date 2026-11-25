@@ -21,6 +21,7 @@
  */
 
 #include "ROS2Visualizer.h"
+#include <cassert>
 
 #include "core/VioManager.h"
 #include "ros/ROSVisualizerHelper.h"

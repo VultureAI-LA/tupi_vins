@@ -20,6 +20,7 @@
  */
 
 #include <Eigen/Eigen>
+#include <cassert>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/foreach.hpp>

@@ -21,6 +21,7 @@
  */
 
 #include "TrackSIM.h"
+#include <cassert>
 
 #include "cam/CamBase.h"
 #include "feat/Feature.h"

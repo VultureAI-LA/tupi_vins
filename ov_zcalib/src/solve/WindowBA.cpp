@@ -11,6 +11,7 @@
  */
 
 #include "WindowBA.h"
+#include <cassert>
 
 #include <chrono>
 #include <cstdio>

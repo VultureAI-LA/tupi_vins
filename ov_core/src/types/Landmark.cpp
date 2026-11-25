@@ -21,6 +21,7 @@
  */
 
 #include "Landmark.h"
+#include <cassert>
 
 using namespace ov_type;
 

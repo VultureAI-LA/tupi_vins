@@ -24,6 +24,7 @@
 #define OV_CORE_CAM_BASE_H
 
 #include <Eigen/Eigen>
+#include <cassert>
 #include <memory>
 #include <unordered_map>
 

@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 cmake_minimum_required(VERSION 3.5)
 
 # Find ROS build system
@@ -80,7 +86,7 @@ if (NOT catkin_FOUND OR NOT ENABLE_ROS)
     # Standalone install: the libraries share lib/ and resolve each other (and
     # ov_core's optional libov_modal_flow_host) without LD_LIBRARY_PATH; RUNPATH
     # is not transitive, so each library needs its own.
-    set_target_properties(ov_msckf_lib PROPERTIES INSTALL_RPATH "$ORIGIN")
+    set_target_properties(ov_msckf_lib PROPERTIES INSTALL_RPATH "${OV_ORIGIN}")
 endif ()
 install(TARGETS ov_msckf_lib
         ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
@@ -97,7 +103,7 @@ install(DIRECTORY src/
 add_executable(ov_msckf_replay src/run_replay_msckf.cpp)
 target_link_libraries(ov_msckf_replay ov_msckf_lib ${thirdparty_libraries} ${CMAKE_DL_LIBS})
 if (NOT catkin_FOUND OR NOT ENABLE_ROS)
-    set_target_properties(ov_msckf_replay PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    set_target_properties(ov_msckf_replay PROPERTIES INSTALL_RPATH "${OV_ORIGIN}/../${CMAKE_INSTALL_LIBDIR}")
 endif ()
 install(TARGETS ov_msckf_replay
         RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}

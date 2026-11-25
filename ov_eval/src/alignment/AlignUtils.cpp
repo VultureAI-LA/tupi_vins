@@ -20,6 +20,7 @@
  */
 
 #include "AlignUtils.h"
+#include <cassert>
 
 using namespace ov_eval;
 

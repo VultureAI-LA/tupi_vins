@@ -21,6 +21,7 @@
  */
 
 #include "FeatureDatabase.h"
+#include <cassert>
 #include "utils/InitializerPhysicalWarmResult.h"
 
 #include <algorithm>

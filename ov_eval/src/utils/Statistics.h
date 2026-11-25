@@ -23,6 +23,7 @@
 #define OV_EVAL_STATISTICS_H
 
 #include <fstream>
+#include <cassert>
 #include <iostream>
 #include <string>
 

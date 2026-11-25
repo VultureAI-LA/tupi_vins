@@ -21,6 +21,7 @@
  */
 
 #include "UpdaterHelper.h"
+#include <cassert>
 #include "LegacyExposure.h"
 
 #include <algorithm>

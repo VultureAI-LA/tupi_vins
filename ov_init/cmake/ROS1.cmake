@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 cmake_minimum_required(VERSION 3.5)
 
 # Find ROS build system
@@ -102,7 +108,7 @@ if (NOT catkin_FOUND OR NOT ENABLE_ROS)
     # Standalone install: the libraries share lib/ and resolve each other (and
     # ov_core's optional libov_modal_flow_host) without LD_LIBRARY_PATH; RUNPATH
     # is not transitive, so each library needs its own.
-    set_target_properties(ov_init_lib PROPERTIES INSTALL_RPATH "$ORIGIN")
+    set_target_properties(ov_init_lib PROPERTIES INSTALL_RPATH "${OV_ORIGIN}")
 endif ()
 install(TARGETS ov_init_lib
         ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}

@@ -21,6 +21,7 @@
  */
 
 #include "VioManager.h"
+#include <cassert>
 #include "init/PhysicalResetWindow.h"
 #include "init/MarginalResetPrior.h"
 

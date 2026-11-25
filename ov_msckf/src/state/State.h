@@ -24,6 +24,7 @@
 #define OV_MSCKF_STATE_H
 
 #include "utils/finite.h"
+#include <cassert>
 #include <algorithm>
 #include <array>
 #include <cmath>

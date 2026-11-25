@@ -24,6 +24,7 @@
 #define OV_TYPE_TYPE_POSEJPL_H
 
 #include "JPLQuat.h"
+#include <cassert>
 #include "Vec.h"
 #include "utils/quat_ops.h"
 

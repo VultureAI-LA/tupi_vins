@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 cmake_minimum_required(VERSION 3.5)
 
 # Find ros dependencies
@@ -74,7 +80,7 @@ install(TARGETS ov_core_lib
         PUBLIC_HEADER DESTINATION include
 )
 if (OV_MODAL_FLOW_HOST)
-    set_property(TARGET ov_core_lib APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    set_property(TARGET ov_core_lib APPEND PROPERTY INSTALL_RPATH "${OV_ORIGIN}")
     ov_modal_flow_host_install(lib bin include)
 endif ()
 install(DIRECTORY src/
