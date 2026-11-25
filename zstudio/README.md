@@ -444,6 +444,17 @@ targets and Tg's precision ceiling. Together they are the calibrator profile,
 results and passes it to `ov_zcalibrate --config`, and a device's own file can
 be loaded, saved or previewed.
 
+A finished (DONE) calibration offers **Create VIO preset…**, on the run panel
+and on **Results**: a copy of a base preset (`d455` for a D455) with the
+calibration's intrinsics, `T_imu_cam`, `timeshift_cam_imu` and IMU chain (a
+calibrated chain is written in OpenVINS's `rpng` model, zcalib's own gauge),
+plus a `calibration.json` naming what was estimated and what kept its starting
+value. Presets are saved in the user's preset folder
+(`~/Library/Application Support/zstudio/presets`,
+`~/.local/share/zstudio/presets` on Linux, `$ZSTUDIO_PRESETS` overrides), which
+the VIO page searches first after `$OV_CONFIG_DIR`; choosing one there turns on
+*Use the preset's camera calibration*.
+
 Images decode on worker threads at the size they are displayed (RAW10/RAW12
 previews read only the packed high bits), and plots and the timeline redraw
 only what moves, so playback keeps every camera at its full rate.

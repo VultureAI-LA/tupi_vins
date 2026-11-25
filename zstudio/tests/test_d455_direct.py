@@ -965,6 +965,7 @@ class LiveCalibrationWindow(unittest.TestCase):
         written, notes = calibprofile.load(profiles[0])
         self.assertEqual((written["profile"], notes), ("library", []))
         self.assertIn("--config", page.console.toPlainText())
+        self.assertFalse(page.preset_button.isVisible(), "only a finished calibration offers a preset")
 
 
 class Rectifier(unittest.TestCase):

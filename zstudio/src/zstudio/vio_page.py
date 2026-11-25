@@ -649,11 +649,42 @@ class VioPage(QWidget):
     def _template_changed(self):
         name = self.template.currentText()
         summary = preset_summary(name) if name else ""
+        info = None
+        if name:
+            from .presets import calibration_info
+
+            info = calibration_info(name)
+        if info:
+            # A preset made from a calibration carries this unit's own camera + IMU values:
+            # use them instead of the source's factory ones (restored when switching away).
+            if not getattr(self, "_calibrated_preset", False):
+                self._cameras_before = self.template_cameras.isChecked()
+            self.template_cameras.setChecked(True)
+            summary = (
+                f"Calibrated by ov_zcalib on {str(info.get('created', ''))[:10]}"
+                + (f" from a {info['source']}" if info.get("source") else "")
+                + f"; uses its own camera calibration (base {info.get('base', '?')})."
+            )
+        elif getattr(self, "_calibrated_preset", False):
+            self.template_cameras.setChecked(getattr(self, "_cameras_before", False))
+        self._calibrated_preset = bool(info)
         self.template_field.hint.setText(
             summary or ("OpenVINS settings from config/" + name if name else "No preset found.")
         )
         self.template_field.hint.setVisible(True)
         self._setup_changed()
+
+    def presets_changed(self, select=None):
+        """The preset list changed (a new one was created); ``select`` it when given."""
+        current = select or self.template.currentText()
+        self.template.blockSignals(True)
+        self.template.clear()
+        for name in self._templates():
+            self.template.addItem(str(name))
+        if current:
+            self.template.setCurrentText(current)
+        self.template.blockSignals(False)
+        self._template_changed()
 
     def _refresh_readiness(self):
         """What the run needs, met (✓), advisable (•) or missing (✕); Run waits for the ✕."""

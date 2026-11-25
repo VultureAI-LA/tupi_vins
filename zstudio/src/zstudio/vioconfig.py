@@ -10,12 +10,13 @@ is device-specific, so it is rebuilt from the log.
 Template search order (first hit per preset name wins):
 
 1. ``$OV_CONFIG_DIR`` (a directory of presets),
-2. the source checkout: the nearest ``config/`` above this file that contains
+2. the user's own presets (``user_presets_dir()``: presets made from calibrations),
+3. the source checkout: the nearest ``config/`` above this file that contains
    ``*/estimator_config.yaml``,
-3. installed packages: ``<prefix>/share/ov_msckf/config`` for every prefix in
+4. installed packages: ``<prefix>/share/ov_msckf/config`` for every prefix in
    ``AMENT_PREFIX_PATH`` / ``CMAKE_PREFIX_PATH`` (ov_msckf installs its configs
    there for ROS 2), and ``config/`` under ``ROS_PACKAGE_PATH`` entries,
-4. the studio's own install: ``<prefix>/share/zstudio/openvins_config``.
+5. the studio's own install: ``<prefix>/share/zstudio/openvins_config``.
 
 Default template: ``voxl_sim`` for voxl-logger logs -- it carries the shipped
 VOXL production estimator set (AR0144 fisheye, 1 kHz IMU) -- and ``euroc_mav``
@@ -36,6 +37,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -81,12 +83,26 @@ REQUIRED_KEYS = (
 )
 
 
+def user_presets_dir():
+    """Where presets made in the studio live (``$ZSTUDIO_PRESETS`` overrides)."""
+    env = os.environ.get("ZSTUDIO_PRESETS")
+    if env:
+        return Path(env).expanduser()
+    home = Path.home()
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "zstudio" / "presets"
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA") or home) / "zstudio" / "presets"
+    return Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "zstudio" / "presets"
+
+
 def config_roots():
     """Directories holding preset subdirectories, in search order."""
     roots = []
     env = os.environ.get("OV_CONFIG_DIR")
     if env:
         roots.append(Path(env).expanduser())
+    roots.append(user_presets_dir())
     for parent in Path(__file__).resolve().parents:
         candidate = parent / "config"
         if candidate.is_dir() and any(candidate.glob(f"*/{ESTIMATOR}")):

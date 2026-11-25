@@ -1,4 +1,5 @@
-"""Calibrator profiles (ov_zcalib.yaml) from the Calibrate page."""
+"""Calibrator profiles (ov_zcalib.yaml) from the Calibrate page, and VIO presets made
+from finished calibrations."""
 
 import json
 import os
@@ -13,6 +14,49 @@ import numpy as np
 from zstudio import calibprofile
 
 from test_d455_direct import dispose, live_log_from, qt_app, stream_records
+
+
+def rotation(axis, angle):
+    axis = np.asarray(axis, float) / np.linalg.norm(axis)
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    return np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * k @ k
+
+
+def calibration_report(state="DONE", cameras=1, imu_identity=True):
+    """A report.json shaped like ov_zcalibrate's (values.committed + provenance)."""
+    Dw = np.eye(3) if imu_identity else np.array([[1.01, 0.002, -0.001], [0, 0.99, 0.003], [0, 0, 1.02]])
+    Da = np.eye(3) if imu_identity else np.array([[0.98, -0.004, 0.002], [0, 1.03, 0.001], [0, 0, 0.995]])
+    R_acc = np.eye(3) if imu_identity else rotation([1, 2, 3], 0.01)
+    Tg = np.zeros((3, 3)) if imu_identity else np.arange(1, 10).reshape(3, 3) * 1e-5
+    cams = []
+    for n in range(cameras):
+        cams.append(
+            {
+                "R_ItoC": rotation([0.3, -1, 0.2 + n], 0.05 + n).ravel().tolist(),
+                "p_IinC": [-0.027 + n * 0.1, -0.003, -0.015],
+                "timeshift_cam_imu": 0.0063 + n * 1e-3,
+                "t_readout": 0.0,
+                "cam_k": [380.6, 380.2, 315.6, 237.0],
+                "cam_d": [0.01, -0.02, 0.001, 0.0005] if n == 0 else [0.1, -0.05, 0.01, -0.002],
+                "fisheye": n == 1,
+                "img_w": 640,
+                "img_h": 480,
+            }
+        )
+    committed = ["q_ItoC@0", "p_IinC@0", "td@0"] + ([] if imu_identity else ["dw", "da", "q_AtoI", "tg"])
+    return {
+        "verdict": {"state": state},
+        "values": {
+            "committed": {
+                "Dw": Dw.ravel().tolist(),
+                "Da": Da.ravel().tolist(),
+                "R_ACCtoIMU": R_acc.ravel().tolist(),
+                "Tg": Tg.ravel().tolist(),
+                "cams": cams,
+            }
+        },
+        "provenance": {"committed_blocks": committed, "seed_blocks": []},
+    }
 
 
 def engine_with_config():
@@ -300,6 +344,118 @@ class CalibrationPageProfile(unittest.TestCase):
         restored = again.calib_profile()
         for key in ("estimate_tg", "gyroscope_noise_density", "tg_max_sigma", "max_clones", "seed_tg"):
             self.assertEqual(restored[key], profile[key], key)
+
+
+class Presets(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.previous = os.environ.get("ZSTUDIO_PRESETS")
+        os.environ["ZSTUDIO_PRESETS"] = str(self.tmp / "presets")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        if self.previous is None:
+            os.environ.pop("ZSTUDIO_PRESETS", None)
+        else:
+            os.environ["ZSTUDIO_PRESETS"] = self.previous
+
+    def test_a_calibration_becomes_a_listed_preset_openvins_reads_back(self):
+        from zstudio import presets
+        from zstudio.params import ParamFile
+        from zstudio.vioconfig import list_templates, template_path
+
+        report = calibration_report(cameras=2, imu_identity=False)
+        out = presets.preset_from_calibration(
+            report, "rig_cal", "d455", report_path="r.json", topics=["/cam/left", None], source="log x"
+        )
+        self.assertIn("rig_cal", list_templates())
+        self.assertEqual(template_path("rig_cal"), out)
+        values = report["values"]["committed"]
+        chain = ParamFile.load(out / "kalibr_imucam_chain.yaml")
+        for n, cam in enumerate(values["cams"]):
+            T = np.array(chain.value(f"cam{n}.T_imu_cam"), float)
+            R_ItoC = T[:3, :3].T  # what VioManagerOptions derives from T_imu_cam
+            p_IinC = -R_ItoC @ T[:3, 3]
+            np.testing.assert_allclose(R_ItoC, np.reshape(cam["R_ItoC"], (3, 3)), atol=1e-12)
+            np.testing.assert_allclose(p_IinC, cam["p_IinC"], atol=1e-12)
+            self.assertAlmostEqual(chain.value(f"cam{n}.timeshift_cam_imu"), cam["timeshift_cam_imu"])
+            self.assertEqual(chain.value(f"cam{n}.intrinsics"), cam["cam_k"])
+            self.assertEqual(chain.value(f"cam{n}.distortion_coeffs"), cam["cam_d"])
+        self.assertEqual(chain.value("cam0.distortion_model"), "radtan")
+        self.assertEqual(chain.value("cam1.distortion_model"), "equidistant")
+        self.assertEqual(chain.value("cam0.rostopic"), "/cam/left")
+        imu = ParamFile.load(out / "kalibr_imu_chain.yaml")
+        self.assertEqual(imu.value("imu0.model"), "rpng")
+        Dw = np.linalg.inv(np.array(imu.value("imu0.Tw"), float))
+        np.testing.assert_allclose(Dw, np.reshape(values["Dw"], (3, 3)), atol=1e-12)
+        np.testing.assert_allclose(
+            np.array(imu.value("imu0.R_IMUtoACC"), float).T, np.reshape(values["R_ACCtoIMU"], (3, 3)), atol=1e-12
+        )
+        np.testing.assert_allclose(np.array(imu.value("imu0.R_IMUtoGYRO"), float), np.eye(3))
+        np.testing.assert_allclose(np.array(imu.value("imu0.Tg"), float), np.reshape(values["Tg"], (3, 3)), atol=1e-15)
+        est = ParamFile.load(out / "estimator_config.yaml")
+        self.assertEqual(est.value("max_cameras"), 2)
+        info = presets.calibration_info("rig_cal")
+        self.assertEqual(info["base"], "d455")
+        self.assertIn("IMU: gyro intrinsics, accel intrinsics, accel alignment, Tg", info["estimated"])
+        self.assertIn("cam1: rotation, translation, time offset, intrinsics, readout", info["starting_values"])
+        from zstudio.vio_page import preset_summary
+
+        self.assertIn("calibrated by ov_zcalib", preset_summary("rig_cal"))
+
+    def test_only_finished_calibrations_and_new_names(self):
+        from zstudio import presets
+
+        with self.assertRaises(ValueError):
+            presets.preset_from_calibration(calibration_report(state="ABORT"), "x1", "d455")
+        presets.preset_from_calibration(calibration_report(), "x1", "d455")
+        for name in ("x1", "d455", "", "../up", "a b"):
+            self.assertTrue(presets.name_problem(name), name)
+            with self.assertRaises(ValueError):
+                presets.preset_from_calibration(calibration_report(), name, "d455")
+        self.assertFalse(any(p.name.startswith(".") for p in (self.tmp / "presets").iterdir()), "no staging left")
+
+    def test_an_identity_calibration_keeps_the_base_imu_model(self):
+        from zstudio import presets
+        from zstudio.params import ParamFile
+
+        out = presets.preset_from_calibration(calibration_report(), "plain", "euroc_mav")
+        imu = ParamFile.load(out / "kalibr_imu_chain.yaml")
+        self.assertNotEqual(imu.value("imu0.model", "kalibr"), "rpng")
+        np.testing.assert_allclose(np.array(imu.value("imu0.Tw"), float), np.eye(3))
+
+    def test_the_vio_page_uses_a_calibrated_preset_s_own_calibration(self):
+        from zstudio import presets
+        from zstudio.vio_page import VioPage
+
+        qt_app()
+        presets.preset_from_calibration(calibration_report(), "d455_mine", "d455", source="live D455")
+        page = VioPage(lambda: None)
+        self.addCleanup(dispose, page)
+        page.presets_changed(select="d455")
+        self.assertFalse(page.template_cameras.isChecked())
+        page.presets_changed(select="d455_mine")
+        self.assertEqual(page.template.currentText(), "d455_mine")
+        self.assertTrue(page.template_cameras.isChecked())
+        self.assertIn("Calibrated by ov_zcalib", page.template_field.hint.text())
+        page.template.setCurrentText("d455")
+        self.assertFalse(page.template_cameras.isChecked(), "switching away restores the choice")
+
+    def test_the_dialog_creates_a_preset_under_a_new_name(self):
+        from zstudio.dialogs import PresetDialog
+
+        qt_app()
+        dialog = PresetDialog(calibration_report(), "r.json", {"base": "d455", "source": "live D455"})
+        self.addCleanup(dispose, dialog)
+        self.assertEqual(dialog.base.currentText(), "d455")
+        self.assertTrue(dialog.ok.isEnabled())
+        dialog.name.setText("d455")
+        self.assertFalse(dialog.ok.isEnabled(), "an existing name is refused")
+        dialog.name.setText("mine")
+        dialog._create()
+        self.assertEqual(dialog.created, self.tmp / "presets" / "mine")
+        self.assertTrue((dialog.created / "calibration.json").is_file())
 
 
 if __name__ == "__main__":

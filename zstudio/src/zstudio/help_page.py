@@ -83,7 +83,7 @@ HTML = """
 <p><b>Orientation…</b> edits the rotation and the extrinsics (parent frame, roll/pitch/yaw, translation) with a live preview and a gravity check that tells whether the image is upright. Changes apply immediately for the session; the bar under the preview offers <b>Save…</b> or <b>Revert</b>. Saving asks first and lists what it writes: the log's <code>extrinsics.conf</code> (a <code>.bak</code> copy is kept) and <code>ov_studio.json</code> for rotations; bags get a sidecar next to the bag. Logged frames are never modified.</p>
 
 <a name="vio"></a><h1>VIO</h1>
-<p>Check the cameras and IMU, pick a template (<code>voxl_sim</code> for VOXL logs, <code>euroc_mav</code> otherwise) and <b>Generate config</b>: intrinsics come from the log, <code>T_imu_cam</code> from its rig, plus the measured IMU rate and gates that match the IMU's mounting. Every derived value is highlighted in <b>Parameters</b>, a searchable editor for the YAML. For public datasets whose preset describes the same device, or bags without CameraInfo, use <b>Use the template's camera calibration</b>.</p>
+<p>Check the cameras and IMU, pick a template (<code>voxl_sim</code> for VOXL logs, <code>euroc_mav</code> otherwise) and <b>Generate config</b>: intrinsics come from the log, <code>T_imu_cam</code> from its rig, plus the measured IMU rate and gates that match the IMU's mounting. Every derived value is highlighted in <b>Parameters</b>, a searchable editor for the YAML. For public datasets whose preset describes the same device, or bags without CameraInfo, use <b>Use the preset's camera calibration</b> (Advanced); presets made from a calibration (Results → <b>Create VIO preset…</b>) turn it on by themselves.</p>
 <p><b>Run VIO</b> replays the log through <code>ov_msckf_replay</code> without ROS. The trajectory, the filter's tracks on each camera and plots of position, velocity, biases, uncertainty, online extrinsic and time-offset calibration and update time all follow the playhead, so a finished run can be scrubbed. Diverged or never-initialized runs are flagged. <b>Tracker</b> offers CPU TrackKLT (default) and, when a build with the OpenCL host harness is present, TrackOCL on the GPU.</p>
 
 <a name="calibrate"></a><h1>Calibrate</h1>
@@ -95,6 +95,7 @@ HTML = """
 
 <a name="results"></a><h1>Results</h1>
 <p>The verdict, every calibration block with its decision (committed or seed retained) and why, committed values with the rig, posterior precision relative to the prior, and the full evidence. Posterior σ is local curvature precision, not accuracy.</p>
+<p><b>Create VIO preset…</b> (after a finished calibration) makes a new estimator preset: a base preset's settings with this calibration's intrinsics, camera-IMU transform, time offset and IMU chain, listing which values were estimated and which are starting values. It is saved in your preset folder and chosen on the VIO page, which then uses its own camera calibration.</p>
 
 <a name="cli"></a><h1>Command line</h1>
 <pre>ov_log_inspector LOG --html            # the Inspect checks, headless (exit 1 on problems)

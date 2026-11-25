@@ -393,6 +393,7 @@ class StudioWindow(QMainWindow):
         self.calibration_page.finish_requested.connect(self.finish_live_calibration)
         self.calibration_page.cancel_requested.connect(self.cancel_calibration)
         self.calibration_page.show_results.connect(lambda: self.navigate(PAGE_RESULTS))
+        self.calibration_page.create_preset.connect(self.create_preset)
         self.calibration_page.open_folder.connect(self.open_output_folder)
         self.calibration_page.help_requested.connect(self.show_help)
         # Historical attribute names (scripts and integration tests drive these).
@@ -622,6 +623,7 @@ class StudioWindow(QMainWindow):
                 button("Export report", self.export_report, "download"),
                 button("Output folder", self.open_output_folder, "folder"),
                 None,
+                self._results_preset_button(),
             )
         )
         tabs = QTabWidget()
@@ -654,6 +656,37 @@ class StudioWindow(QMainWindow):
         caption.setWordWrap(True)
         layout.addWidget(caption)
         return page
+
+    def _results_preset_button(self):
+        self.results_preset_button = button("Create VIO preset…", self.create_preset, "trajectory", True)
+        self.results_preset_button.setToolTip("A new VIO preset with this calibration's camera and IMU values")
+        self.results_preset_button.setEnabled(False)
+        return self.results_preset_button
+
+    def create_preset(self):
+        """A new VIO preset from the shown calibration (a finished, DONE report)."""
+        from .dialogs import PresetDialog
+        from .presets import calibrated_values
+
+        if self.report is None:
+            self.notify("Open or finish a calibration first.")
+            return
+        try:
+            calibrated_values(self.report)
+        except ValueError as error:
+            self.notify(str(error), True)
+            return
+        context = getattr(self, "last_calibration", None) or {}
+        if context.get("report") != str(self.report_path):
+            context = {}  # a report opened from disk: no live context to borrow
+        dialog = PresetDialog(self.report, self.report_path, context, self.vio_page.template.currentText(), self)
+        if dialog.exec_() != QDialog.Accepted or dialog.created is None:
+            return
+        name = dialog.created.name
+        self.vio_page.presets_changed(select=name if dialog.use_now.isChecked() else None)
+        self.notify(f"Created VIO preset {name} ({dialog.created}).")
+        if dialog.use_now.isChecked():
+            self.navigate(PAGE_VIO)
 
     def _console_page(self):
         page = QWidget()
@@ -1954,6 +1987,14 @@ class StudioWindow(QMainWindow):
         except (OSError, ValueError) as error:
             self.notify(f"Cannot write the calibrator profile: {error}", True)
             return
+        cameras = cfg.get("cameras") or []
+        self.last_calibration = {
+            "report": str(report),
+            "source": source_text,
+            "base": self._preset_base(cfg),
+            "topics": [c.name if str(c.name).startswith("/") else None for c in cameras],
+            "imu": getattr(cfg.get("imu"), "name", None),
+        }
         self.calibration_page.remember()
         self.pending_report, self.pending_yaml = str(report), str(output)
         self._cancelled = False
@@ -2022,6 +2063,18 @@ class StudioWindow(QMainWindow):
                     "PREPARE", f"Tracking {names} · {f:.0%}"
                 )
             )
+
+    def _preset_base(self, cfg):
+        """The preset a calibration of this source would refine (e.g. d455 for a D455)."""
+        from .vioconfig import default_template
+
+        source = {"live": cfg.get("live"), "log": self.log_source}.get(cfg["source"])
+        try:
+            if source is None and self.vio_page.template.currentText():
+                return self.vio_page.template.currentText()
+            return default_template(source)
+        except ValueError:
+            return ""
 
     def _start_live_calibration(self, cfg, directory, stamp, output, report):
         """D455 (direct): track and calibrate in ov_zcalibrate as the camera moves."""
@@ -2419,6 +2472,7 @@ class StudioWindow(QMainWindow):
     def _show_report(self, report, path):
         self.report, self.report_path = report, path
         verdict = report.get("verdict", {})
+        self.results_preset_button.setEnabled(verdict.get("state") == "DONE")
         blocks = report.get("blocks", [])
         committed = sum(bool(block.get("committed")) for block in blocks)
         self.result_summary.setText(

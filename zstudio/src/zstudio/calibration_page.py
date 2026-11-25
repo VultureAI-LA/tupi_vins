@@ -158,6 +158,7 @@ class CalibrationPage(QWidget):
     cancel_requested = pyqtSignal()
     finish_requested = pyqtSignal()  # live: end collection and solve
     show_results = pyqtSignal()
+    create_preset = pyqtSignal()  # after a DONE run: a VIO preset from its calibration
     open_folder = pyqtSignal()
     help_requested = pyqtSignal(str)
 
@@ -464,9 +465,12 @@ class CalibrationPage(QWidget):
         self.console.setMinimumHeight(110)
         side.box.addWidget(self.console, 1)
         self.results_button = button("View results", self.show_results.emit, "results")
+        self.preset_button = button("Create VIO preset…", self.create_preset.emit, "trajectory")
+        self.preset_button.setToolTip("A new VIO preset with this calibration's camera and IMU values")
         self.folder_button = plain_button("Open output folder", self.open_folder.emit)
         self.results_button.hide()
-        side.box.addLayout(row(self.results_button, None, self.folder_button))
+        self.preset_button.hide()
+        side.box.addLayout(row(self.results_button, self.preset_button, None, self.folder_button))
         layout.addWidget(side, 0, 1)
         self.clock = QTimer(self)
         self.clock.timeout.connect(self._tick)
@@ -1113,6 +1117,7 @@ class CalibrationPage(QWidget):
         if running:
             self.console.clear()
             self.results_button.hide()
+            self.preset_button.hide()
             self.started = time.monotonic()
             self.clock.start(500)
         else:
@@ -1139,6 +1144,7 @@ class CalibrationPage(QWidget):
             f"color:{GREEN if ok else RED}; background:transparent;"
         )
         self.results_button.setVisible(True)
+        self.preset_button.setVisible(ok)  # a finished calibration can become a VIO preset
 
     def set_live(self, log):
         """Offer (or withdraw, with None) a live D455 as a calibration source."""

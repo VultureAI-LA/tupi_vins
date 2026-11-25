@@ -34,7 +34,7 @@ from PyQt5.QtWidgets import (
 
 from .d455_direct import ACCEL_RATES, GYRO_RATES, IMU_NOISE, IMU_TOPIC
 from .sources import D455_DIRECT, SourceSettings, TopicDiscovery
-from .widgets import MUTED, Expander, OptionCards, button, field, font, label, row, section
+from .widgets import MUTED, RED, Expander, OptionCards, button, check_item, field, font, label, row, section
 
 BRIDGE_COMMAND = "sudo zstudio_d455_bridge"
 NOISE_FIELDS = (
@@ -632,3 +632,103 @@ class SourceDialog(QDialog):
             if not self.discovery.wait(1500):
                 return
         super().done(result)
+
+
+class PresetDialog(QDialog):
+    """A new VIO preset from a finished calibration: a base preset's settings with the
+    calibration's camera and IMU values, saved where the VIO page finds it."""
+
+    def __init__(self, report, report_path, context=None, current=None, parent=None):
+        from .presets import default_name, name_problem, provenance
+        from .vioconfig import list_templates, user_presets_dir
+
+        super().__init__(parent)
+        self.setWindowTitle("Create VIO preset")
+        self.setMinimumWidth(560)
+        self.report, self.report_path = report, report_path
+        self.context = dict(context or {})
+        self.created = None
+        self._name_problem = name_problem
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        layout.addWidget(label("Create a VIO preset from this calibration", 16, bold=True))
+        intro = label(
+            "The preset keeps the base preset's estimator settings and takes this calibration's "
+            "camera intrinsics, camera-IMU transform, time offset and IMU chain.",
+            9.5,
+            MUTED,
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.base = QComboBox()
+        names = list_templates()
+        self.base.addItems(names)
+        preferred = self.context.get("base") or current
+        if preferred in names:
+            self.base.setCurrentText(preferred)
+        self.base.currentTextChanged.connect(self._base_changed)
+        layout.addWidget(field("Based on", self.base, "Noise, features and filter settings come from this preset."))
+        self.name = QLineEdit(default_name(self.base.currentText() or "calibrated"))
+        self._named = False
+        self.name.textEdited.connect(lambda *_: setattr(self, "_named", True))
+        self.name.textChanged.connect(lambda *_: self._check())
+        self.name_field = field("Name", self.name, " ")
+        layout.addWidget(self.name_field)
+        estimated, starting = provenance(report)
+        summary = QVBoxLayout()
+        summary.setSpacing(4)
+        for text in estimated:
+            summary.addWidget(check_item(True, f"Estimated · {text}"))
+        for text in starting:
+            summary.addWidget(check_item(False, f"Starting value · {text}", hint=True))
+        layout.addWidget(field("From this calibration", summary))
+        self.use_now = QCheckBox("Use it on the VIO page now (with its own camera calibration)")
+        self.use_now.setChecked(True)
+        layout.addWidget(self.use_now)
+        where = label(f"Saved in {user_presets_dir()}", 9, MUTED)
+        where.setWordWrap(True)
+        where.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(where)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
+        self.ok = buttons.button(QDialogButtonBox.Ok)
+        self.ok.setText("Create preset")
+        self.ok.setObjectName("primary")
+        buttons.accepted.connect(self._create)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._check()
+
+    def _base_changed(self, base):
+        if not self._named:
+            from .presets import default_name
+
+            self.name.setText(default_name(base or "calibrated"))
+
+    def _check(self):
+        problem = self._name_problem(self.name.text().strip()) if self.base.currentText() else "No base preset found."
+        self.name_field.hint.setText(problem or "Shown under this name in the VIO page's Estimator preset list.")
+        self.name_field.hint.setStyleSheet(f"color:{RED if problem else MUTED}; background:transparent;")
+        self.ok.setEnabled(not problem)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.adjustSize()  # wrapped provenance lines get their height
+
+    def _create(self):
+        from .presets import preset_from_calibration
+
+        try:
+            self.created = preset_from_calibration(
+                self.report,
+                self.name.text().strip(),
+                self.base.currentText(),
+                report_path=self.report_path,
+                topics=self.context.get("topics") or (),
+                imu_topic=self.context.get("imu") if str(self.context.get("imu") or "").startswith("/") else None,
+                source=self.context.get("source", ""),
+            )
+        except Exception as error:
+            QMessageBox.warning(self, "Create VIO preset", str(error))
+            return
+        self.accept()
