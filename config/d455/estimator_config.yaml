@@ -1,0 +1,161 @@
+%YAML:1.0
+
+# Intel RealSense D455, mono RGB + IMU, handheld or on a robot.
+# Estimator keys follow the fork's production set (config/voxl_sim, which mirrors
+# the shipped VOXL fpv configuration). Deviations are marked "D455:".
+# Input: zstudio's D455 (direct) source or a bag in the realsense-ros layout:
+# RGB 640x480 @ 30 Hz rectified to zero distortion, IMU 400 Hz (gyro rate,
+# accelerometer interpolated). zstudio rewrites the camera chain from the
+# stream's CameraInfo and /tf_static; the values in kalibr_imucam_chain.yaml
+# are one unit's factory calibration, a sane seed only.
+#
+# Start every run still for ~2 s, then move: static initialization waits for
+# the first motion after a still period, and ZUPT holds the state while still.
+
+verbosity: "INFO"
+
+use_fej: true
+integration: "rk4"
+use_stereo: false
+# D455: RGB only (zstudio_d455_bridge --ir adds the D4-rectified IR pair)
+max_cameras: 1
+
+calib_cam_extrinsics: true
+calib_cam_intrinsics: true
+# D455: RGB stamps are librealsense frame timestamps, not exposure centers, so the
+# camera-IMU offset (several ms, exposure dependent) must be estimated.
+calib_cam_timeoffset: true
+calib_imu_intrinsics: false
+calib_imu_g_sensitivity: false
+
+max_clones: 11
+max_slam: 30
+max_slam_in_update: 15
+max_msckf_in_update: 10
+dt_slam_delay: 2
+
+gravity_mag: 9.81
+
+feat_rep_msckf: "ANCHORED_MSCKF_INVERSE_DEPTH"
+feat_rep_slam: "ANCHORED_MSCKF_INVERSE_DEPTH"
+feat_rep_aruco: "ANCHORED_MSCKF_INVERSE_DEPTH"
+
+# zero velocity update parameters we can use
+# we support either IMU-based or disparity detection.
+try_zupt: true
+zupt_chi2_multipler: 1.0
+# D455 (handheld) - a camera that is put down must stay put. Measured on a
+# D455 recording that ends still for 19 s: ZUPT only at the beginning drifted
+# 108 m while still; anytime with an 8 px disparity gate misfired during motion
+# (9 m/s); anytime with a 1 px gate drifted 6 mm. The velocity gate only
+# applies to the IMU test; a passing disparity test needs no velocity check.
+zupt_max_velocity: 0.1
+zupt_noise_multiplier: 1
+zupt_max_disparity: 1.0
+zupt_only_at_beginning: false
+prop_window: 0.1
+zupt_prop_window: 0.1
+
+# ==================================================================
+# ==================================================================
+
+init_window_time: 2.0
+init_imu_thresh: 1.0
+init_max_disparity: 20.0
+init_max_features: 50
+
+init_dyn_use: true
+init_dyn_mle_opt_calib: false
+init_dyn_mle_max_iter: 50
+init_dyn_mle_max_time: 0.05
+init_dyn_mle_max_threads: 4
+init_dyn_num_pose: 8
+init_dyn_min_deg: 5.0
+
+init_dyn_inflation_ori: 30
+init_dyn_inflation_vel: 150
+init_dyn_inflation_bg: 10
+init_dyn_inflation_ba: 150
+init_dyn_min_rec_cond: 1e-12
+init_warmstart_inject: true
+
+init_dyn_bias_g: [ 0.001, 0.001, 0.001 ]
+init_dyn_bias_a: [ 0.001, 0.001, 0.001 ]
+# D455: the initializers gate the raw accelerometer against -Z (VOXL's z-down IMU).
+# The D455 IMU is camera-aligned (x right, y down, z forward): held upright it
+# reads gravity along -Y, ~90 deg from -Z, and handheld it can point anywhere.
+# zstudio narrows or widens these from the data at the start of each log.
+init_gravity_max_angle: 179.0
+init_static_gravity_max_angle: 179.0
+init_dyn_grav_prior_sigma: 0.5
+init_dyn_grav_gate_deg: 30.0
+init_dyn_mle_lm_min_lambda: 1.0e-12
+init_dyn_mle_lm_nu_growth: 2.0
+init_dyn_mle_lm_initial_lambda: 1.0e-4
+init_dyn_reset_prior_use: true
+init_dyn_reset_prior_max_bg: 0.2
+init_dyn_reset_prior_max_ba: 1.0
+init_dyn_reset_prior_max_sigma_bg: 0.05
+init_dyn_reset_prior_max_sigma_ba: 0.5
+init_dyn_reset_prior_sigma_floor_bg: 0.005
+init_dyn_reset_prior_sigma_floor_ba: 0.02
+init_dyn_reset_prior_divergence_infl: 3.0
+init_dyn_fix_ba_on_reset: false
+init_dyn_mle_ftol: 1.0e-6
+
+# ==================================================================
+# ==================================================================
+
+record_timing_information: false
+record_timing_filepath: "/tmp/traj_timing.txt"
+
+save_total_state: false
+filepath_est: "/tmp/ov_estimate.txt"
+filepath_std: "/tmp/ov_estimate_std.txt"
+filepath_gt: "/tmp/ov_groundtruth.txt"
+
+# ==================================================================
+# ==================================================================
+
+# our front-end feature tracking parameters
+use_klt: true
+# D455: desktop hosts have no libmodal-flow; zstudio offers TrackOCL when built
+use_gpu: false
+# D455: 640x480 RGB with a ~87 deg field of view, half the VOXL 1280x800 width:
+# more points at a proportionally smaller spacing keep the grid populated.
+num_pts: 120
+fast_threshold: 15
+grid_x: 5
+grid_y: 5
+min_px_dist: 20
+knn_ratio: 0.70
+track_frequency: 30.0
+downsample_cameras: false
+num_opencv_threads: 4
+histogram_method: "HISTOGRAM"
+
+fi_min_dist: 0.1
+fi_max_dist: 60
+fi_max_baseline: 40
+fi_refine_features: true
+fi_max_runs: 5
+
+use_aruco: false
+num_aruco: 1024
+downsize_aruco: true
+
+# ==================================================================
+# ==================================================================
+
+# camera noises and chi-squared threshold multipliers
+up_msckf_sigma_px: 1.2
+up_msckf_chi2_multipler: 20.0
+up_slam_sigma_px: 1.2
+up_slam_chi2_multipler: 1.0
+up_aruco_sigma_px: 1.0
+up_aruco_chi2_multipler: 3.5
+
+use_mask: false
+
+relative_config_imu: "kalibr_imu_chain.yaml"
+relative_config_imucam: "kalibr_imucam_chain.yaml"

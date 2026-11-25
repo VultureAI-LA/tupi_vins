@@ -1,0 +1,40 @@
+%YAML:1.0
+
+imu0:
+  T_i_b:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  # D455 Bosch IMU. Noise from config/rs_d455 (upstream OpenVINS), inflated like
+  # voxl_sim to absorb unmodelled effects: white noise x5, bias random walk x10.
+  accelerometer_noise_density: 0.0103824537
+  accelerometer_random_walk: 0.0041327852
+  gyroscope_noise_density: 0.0010272083
+  gyroscope_random_walk: 0.0001110622
+  rostopic: /camera/camera/imu
+  time_offset: 0.0
+  # zstudio_d455_bridge: gyro rate, accelerometer interpolated to it
+  update_rate: 400.0
+  model: "kalibr"
+  # librealsense applies the factory IMU intrinsics before publishing.
+  Tw:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoGYRO:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Ta:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoACC:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Tg:
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]

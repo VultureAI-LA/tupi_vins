@@ -1,0 +1,19 @@
+%YAML:1.0
+
+# One D455's factory calibration as delivered by zstudio_d455_bridge (RGB rectified
+# to zero distortion; T_cam_imu from librealsense's gyro -> color extrinsics).
+# zstudio replaces these with the connected camera's CameraInfo and /tf_static.
+cam0:
+  T_cam_imu:
+    - [0.999976700007, 0.002809134298, 0.006221591988, -0.029041817253]
+    - [-0.002850063852, 0.999974292906, 0.006579563987, -0.00739074325]
+    - [-0.00620294917, -0.006597142618, 0.999958999725, -0.015489387205]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: []
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [380.604095458984, 380.182891845703, 315.618469238281, 237.045318603516]
+  resolution: [640, 480]
+  rostopic: /camera/camera/color/image_rect
+  timeshift_cam_imu: 0.0
