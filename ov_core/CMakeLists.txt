@@ -81,7 +81,7 @@ elseif (OV_USE_MODAL_FLOW)
 endif ()
 add_definitions(-DHAVE_OPENCL=${OV_USE_MODAL_FLOW} -DOV_HAVE_MODAL_FLOW=${OV_USE_MODAL_FLOW})
 
-# LibreTrackCL: the open-source OpenCL tracker (src/track/libretrackcl). It needs only
+# LibreTrackCL: the open-source OpenCL tracker (src/track/libretrackcl, TrackLibreCL). It needs only
 # OpenCL 1.2 headers and a loader, so OV_LIBRETRACKCL=AUTO (default) builds it whenever OpenCL is
 # found, on any platform; ON fails without OpenCL; OFF never builds it. It extends TrackKLT, so a
 # build with DISABLE_TRACK_KLT has none.
@@ -169,6 +169,9 @@ if (OV_CORE_BUILD_TESTS AND OV_USE_LIBRETRACKCL)
     add_executable(test_libretrackcl src/test_libretrackcl.cpp)
     target_link_libraries(test_libretrackcl ov_core_lib ${thirdparty_libraries})
     add_test(NAME test_libretrackcl COMMAND test_libretrackcl)
+    add_executable(test_track_librecl src/test_track_librecl.cpp)
+    target_link_libraries(test_track_librecl ov_core_lib ${thirdparty_libraries})
+    add_test(NAME test_track_librecl COMMAND test_track_librecl)
 endif ()
 
 # TrackOCL on the host OpenCL harness (built when a libmodal-flow source tree is used).
