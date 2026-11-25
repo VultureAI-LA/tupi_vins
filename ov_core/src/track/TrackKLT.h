@@ -132,6 +132,31 @@ protected:
   void perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &pts0,
                         std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out);
 
+  // ---- the image work, overridable by a tracker that does it elsewhere (LibreTrackCL: on a GPU) ----
+
+  /**
+   * @brief The pyramid tracking needs from camera cam_id's (equalized) image.
+   * Here OpenCV's optical-flow pyramid; a GPU tracker keeps its own on the device and returns only
+   * level 0, which is all detection reads.
+   */
+  virtual void build_pyramid(size_t cam_id, const cv::Mat &img, std::vector<cv::Mat> &imgpyr);
+
+  /**
+   * @brief Initial positions for tracking `from` (camera cam_id's last frame) into its newest frame.
+   * Here the same positions; a tracker fed the gyro predicts the inter-frame rotation.
+   */
+  virtual void predict_points(size_t cam_id, const std::vector<cv::KeyPoint> &from, std::vector<cv::KeyPoint> &to) {
+    (void)cam_id;
+    to = from;
+  }
+
+  /**
+   * @brief Pyramidal Lucas-Kanade from img0pyr into img1pyr; pts1 holds the initial guesses.
+   * Here cv::calcOpticalFlowPyrLK; status is 1 for a tracked point.
+   */
+  virtual void optical_flow(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, const std::vector<cv::Point2f> &pts0,
+                            std::vector<cv::Point2f> &pts1, std::vector<uchar> &status, std::vector<float> &error);
+
   // Parameters for our FAST grid detector
   int threshold;
   int grid_x;

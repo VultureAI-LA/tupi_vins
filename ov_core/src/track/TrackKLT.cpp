@@ -70,7 +70,7 @@ void TrackKLT::feed_new_camera(const CameraData &message) {
 
     // Extract image pyramid
     std::vector<cv::Mat> imgpyr;
-    cv::buildOpticalFlowPyramid(img, imgpyr, win_size, pyr_levels);
+    build_pyramid(cam_id, img, imgpyr);
 
     // Save!
     img_curr[cam_id] = img;
@@ -134,7 +134,8 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
 
   // Our return success masks, and predicted new features
   std::vector<uchar> mask_ll;
-  std::vector<cv::KeyPoint> pts_left_new = pts_left_old;
+  std::vector<cv::KeyPoint> pts_left_new;
+  predict_points(cam_id, pts_left_old, pts_left_new);
 
   // Lets track temporally
   perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll);
@@ -255,8 +256,9 @@ void TrackKLT::feed_stereo(const CameraData &message, size_t msg_id_left, size_t
 
   // Our return success masks, and predicted new features
   std::vector<uchar> mask_ll, mask_rr;
-  std::vector<cv::KeyPoint> pts_left_new = pts_left_old;
-  std::vector<cv::KeyPoint> pts_right_new = pts_right_old;
+  std::vector<cv::KeyPoint> pts_left_new, pts_right_new;
+  predict_points(cam_id_left, pts_left_old, pts_left_new);
+  predict_points(cam_id_right, pts_right_old, pts_right_new);
 
   // Lets track temporally
   parallel_for_(cv::Range(0, 2), LambdaBody([&](const cv::Range &range) {
@@ -669,9 +671,7 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
       std::vector<uchar> mask;
       // perform_matching(img0pyr, img1pyr, kpts0_new, kpts1_new, cam_id_left, cam_id_right, mask);
       std::vector<float> error;
-      cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-      cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, error, win_size, pyr_levels, term_crit,
-                               cv::OPTFLOW_USE_INITIAL_FLOW);
+      optical_flow(img0pyr, img1pyr, pts0_new, pts1_new, mask, error);
 
       // Loop through and record only ones that are valid
       for (size_t i = 0; i < pts0_new.size(); i++) {
@@ -856,8 +856,7 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   // Now do KLT tracking to get the valid new points
   std::vector<uchar> mask_klt;
   std::vector<float> error;
-  cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
-  cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+  optical_flow(img0pyr, img1pyr, pts0, pts1, mask_klt, error);
 
   // Normalize these points, so we can then do ransac
   // We don't want to do ransac on distorted image uvs since the mapping is nonlinear
@@ -885,4 +884,15 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
     kpts0.at(i).pt = pts0.at(i);
     kpts1.at(i).pt = pts1.at(i);
   }
+}
+
+void TrackKLT::build_pyramid(size_t cam_id, const cv::Mat &img, std::vector<cv::Mat> &imgpyr) {
+  (void)cam_id;
+  cv::buildOpticalFlowPyramid(img, imgpyr, win_size, pyr_levels);
+}
+
+void TrackKLT::optical_flow(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, const std::vector<cv::Point2f> &pts0,
+                            std::vector<cv::Point2f> &pts1, std::vector<uchar> &status, std::vector<float> &error) {
+  cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 30, 0.01);
+  cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, status, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 }
