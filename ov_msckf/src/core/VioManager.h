@@ -480,6 +480,11 @@ protected:
   /// Our sparse feature tracker (klt or descriptor)
   std::shared_ptr<ov_core::TrackBase> trackFEATS;
 
+  /// The tracker predicts tracks from the gyro (LibreTrackCL with libretrackcl_gyro_prediction), so
+  /// it is fed the gyro, the camera rotations and the gyro bias; no other tracker is (TrackOCL's
+  /// IMU seeding stays unwired, its original behavior).
+  bool track_with_gyro = false;
+
   /// Our aruoc tracker
   std::shared_ptr<ov_core::TrackBase> trackARUCO;
 

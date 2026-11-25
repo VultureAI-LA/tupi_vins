@@ -53,6 +53,9 @@
 #ifndef DISABLE_TRACK_KLT
 #include "track/TrackKLT.h"
 #endif
+#if OV_HAVE_LIBRETRACKCL
+#include "track/TrackLibreCL.h"
+#endif
 #if OV_HAVE_MODAL_FLOW
 #include "track/TrackOCL/TrackOCL.h"
 #if defined(__has_include)
@@ -104,6 +107,15 @@ int print_capabilities() {
 #if OV_HAVE_MODAL_FLOW
   trackers += std::string(trackers.empty() ? "" : ",") + "\"ocl\"";
 #endif
+  // LibreTrackCL is offered only when this machine has an OpenCL device it builds on.
+  std::string libre_device = "null";
+#if OV_HAVE_LIBRETRACKCL
+  try {
+    libre_device = "\"" + json_escape(libretrackcl::Device::open()->description()) + "\"";
+    trackers += std::string(trackers.empty() ? "" : ",") + "\"libretrackcl\"";
+  } catch (const std::exception &) {
+  }
+#endif
   trackers += std::string(trackers.empty() ? "" : ",") + "\"descriptor\"";
   std::string version = "null", runtime = "null";
 #ifdef OV_REPLAY_MODAL_FLOW_VERSION
@@ -117,9 +129,9 @@ int print_capabilities() {
     runtime = "\"" + json_escape(fn()) + "\"";
 #endif
   std::printf("{\"sensor_stream\":%u,\"vio_results\":%u,\"trackers\":[%s],\"modal_flow\":%s,"
-              "\"modal_flow_version\":%s,\"modal_flow_runtime_version\":%s}\n",
+              "\"modal_flow_version\":%s,\"modal_flow_runtime_version\":%s,\"libretrackcl_device\":%s}\n",
               kSensorVersion, kResultVersion, trackers.c_str(), OV_HAVE_MODAL_FLOW ? "true" : "false", version.c_str(),
-              runtime.c_str());
+              runtime.c_str(), libre_device.c_str());
   std::fflush(stdout);
   return 0;
 }
@@ -178,6 +190,10 @@ std::string tracker_name(const std::shared_ptr<ov_core::TrackBase> &tracker) {
 #if OV_HAVE_MODAL_FLOW
   if (std::dynamic_pointer_cast<ov_core::TrackOCL>(tracker))
     return "TrackOCL (OpenCL, libmodal-flow)";
+#endif
+#if OV_HAVE_LIBRETRACKCL
+  if (auto libre = std::dynamic_pointer_cast<ov_core::TrackLibreCL>(tracker)) // before TrackKLT, which it extends
+    return "LibreTrackCL (OpenCL, " + libre->device() + "; gyro prediction " + (libre->gyro_prediction() ? "on" : "off") + ")";
 #endif
 #ifndef DISABLE_TRACK_KLT
   if (std::dynamic_pointer_cast<ov_core::TrackKLT>(tracker))
@@ -246,10 +262,9 @@ public:
     sys_->prepare_camera_replay();
     sys_->set_camera_processed_callback(
         [this](const ov_core::CameraData &msg, bool processed) { return on_processed(msg, processed); });
-    results_.message(0, "tracker: " + tracker_name(sys_->get_track_feats()) +
-                            (params_.use_gpu && tracker_name(sys_->get_track_feats()).rfind("TrackOCL", 0) != 0
-                                 ? " (use_gpu requested, OpenCL unavailable in this build)"
-                                 : ""));
+    const std::string tracker = tracker_name(sys_->get_track_feats());
+    const bool on_gpu = tracker.rfind("TrackOCL", 0) == 0 || tracker.rfind("LibreTrackCL", 0) == 0;
+    results_.message(0, "tracker: " + tracker + (params_.use_gpu && !on_gpu ? " (use_gpu requested, no usable OpenCL tracker)" : ""));
     results_.message(0, "cameras: " + std::to_string(num_cameras_) +
                             (forced_sync_ ? ", forced sync" : ", asynchronous") +
                             (params_.use_stereo ? ", stereo" : ""));

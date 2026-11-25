@@ -595,6 +595,23 @@ struct VioManagerOptions {
   // If we should use GPU to run tracking functions
   bool use_gpu = false;
 
+  /// Which GPU tracker use_gpu selects: "auto" (TrackOCL when built with libmodal-flow, else
+  /// LibreTrackCL when built with OpenCL, else the CPU tracker), "libretrackcl" or "modal_flow".
+  std::string gpu_tracker = "auto";
+
+  /// LibreTrackCL: start each track from its gyro-predicted position; false starts it from its last
+  /// position, as TrackKLT does (the tracker is then not fed the gyro at all).
+  bool libretrackcl_gyro_prediction = true;
+  /// LibreTrackCL: also solve a window's gain and bias where they changed significantly, for
+  /// input that is not histogram-equalized (equalization already cancels exposure changes).
+  bool libretrackcl_photometric = false;
+  /// LibreTrackCL: forward-backward round-trip limit [px] (the RANSAC threshold); 0 disables it.
+  double libretrackcl_max_fb_error = 2.0;
+  /// LibreTrackCL: finest pyramid level tracked. 1 skips full resolution and doubles the level-1
+  /// result: longer tracks, faster, ~0.03 px precision instead of ~0.012 px (far below the pixel
+  /// noise); 0 tracks at full resolution like the CPU tracker.
+  int libretrackcl_finest_level = 1;
+
   // Session-static stereo calibration packed for libmodal-flow. Populated by
   // VoxlConfigure (intrinsics + composed extrinsic) and marked valid once the
   // full pack is filled in. VioManager passes it into TrackOCL via
@@ -666,6 +683,15 @@ struct VioManagerOptions {
       parser->parse_config("use_stereo", use_stereo);
       parser->parse_config("use_klt", use_klt);
       parser->parse_config("use_gpu", use_gpu);
+      parser->parse_config("gpu_tracker", gpu_tracker, false);
+      parser->parse_config("libretrackcl_gyro_prediction", libretrackcl_gyro_prediction, false);
+      parser->parse_config("libretrackcl_photometric", libretrackcl_photometric, false);
+      parser->parse_config("libretrackcl_max_fb_error", libretrackcl_max_fb_error, false);
+      parser->parse_config("libretrackcl_finest_level", libretrackcl_finest_level, false);
+      if (gpu_tracker != "auto" && gpu_tracker != "libretrackcl" && gpu_tracker != "modal_flow") {
+        PRINT_ERROR(RED "gpu_tracker must be auto, libretrackcl or modal_flow (got %s)\n" RESET, gpu_tracker.c_str());
+        std::exit(EXIT_FAILURE);
+      }
       parser->parse_config("use_aruco", use_aruco);
       parser->parse_config("downsize_aruco", downsize_aruco);
       parser->parse_config("downsample_cameras", downsample_cameras);
@@ -700,6 +726,9 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - use_stereo: %d\n", use_stereo);
     PRINT_DEBUG("  - use_klt: %d\n", use_klt);
     PRINT_DEBUG("  - use_gpu: %d\n", use_gpu);
+    PRINT_DEBUG("  - gpu_tracker: %s\n", gpu_tracker.c_str());
+    PRINT_DEBUG("  - libretrackcl: gyro prediction %d, photometric %d, max fb error %.2f px, finest level %d\n",
+                libretrackcl_gyro_prediction, libretrackcl_photometric, libretrackcl_max_fb_error, libretrackcl_finest_level);
     PRINT_DEBUG("  - use_aruco: %d\n", use_aruco);
     PRINT_DEBUG("  - downsize aruco: %d\n", downsize_aruco);
     PRINT_DEBUG("  - downsize cameras: %d\n", downsample_cameras);

@@ -40,6 +40,9 @@
 #ifndef DISABLE_TRACK_KLT
 #include "track/TrackKLT.h"
 #endif
+#if OV_HAVE_LIBRETRACKCL
+#include "track/TrackLibreCL.h"
+#endif
 #include "track/TrackSIM.h"
 #include "types/Landmark.h"
 #include "types/LandmarkRepresentation.h"
@@ -247,14 +250,10 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   // NOTE: we will split the total number of features over all cameras uniformly
   int init_max_features = std::floor((double)params.init_options.init_max_features / (double)params.state_options.num_cameras);
   if (params.use_klt) {
-#if !OV_HAVE_MODAL_FLOW
-    // Host/test builds without the VOXL sysroot have no TrackOCL: fall back to the CPU tracker
-    if (params.use_gpu) {
-      fprintf(stderr, "[VioManager] use_gpu requested but modal_flow/OpenCL is unavailable in this build; using CPU tracker\n");
-    }
-    if (false) {
-#else
-    if (params.use_gpu) {
+    // use_gpu: TrackOCL (libmodal-flow) or LibreTrackCL (any OpenCL 1.2 device), as gpu_tracker
+    // and this build allow; otherwise, or when no device works, the CPU tracker below.
+#if OV_HAVE_MODAL_FLOW
+    if (params.use_gpu && params.gpu_tracker != "libretrackcl") {
       auto track_ocl = std::make_shared<TrackOCL>(state->_cam_intrinsics_cameras, init_max_features,
                                                   state->_options.max_aruco_features, params.use_stereo,
                                                   params.fast_threshold, params.grid_x, params.grid_y, params.min_px_dist);
@@ -273,8 +272,29 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
                         "populated; stereo features will stay mono-only\n");
       }
       trackFEATS = std::static_pointer_cast<TrackBase>(track_ocl);
+    }
 #endif
-    } else {
+#if OV_HAVE_LIBRETRACKCL
+    if (params.use_gpu && trackFEATS == nullptr && params.gpu_tracker != "modal_flow") {
+      try {
+        auto libre = std::make_shared<TrackLibreCL>(state->_cam_intrinsics_cameras, init_max_features, state->_options.max_aruco_features,
+                                                    params.use_stereo, params.histogram_method, params.fast_threshold, params.grid_x,
+                                                    params.grid_y, params.min_px_dist);
+        libre->set_gyro_prediction(params.libretrackcl_gyro_prediction);
+        track_with_gyro = params.libretrackcl_gyro_prediction;
+        libre->flow_options().photometric = params.libretrackcl_photometric;
+        libre->flow_options().max_fb_error = (float)params.libretrackcl_max_fb_error;
+        libre->flow_options().finest_level = std::max(0, std::min(params.libretrackcl_finest_level, libre->flow_options().levels - 1));
+        trackFEATS = libre;
+      } catch (const std::exception &e) {
+        fprintf(stderr, "[VioManager] use_gpu: %s; using the CPU tracker\n", e.what());
+      }
+    }
+#endif
+    if (params.use_gpu && trackFEATS == nullptr)
+      fprintf(stderr, "[VioManager] use_gpu requested, but no GPU tracker (gpu_tracker: %s) is usable; using the CPU tracker\n",
+              params.gpu_tracker.c_str());
+    if (trackFEATS == nullptr) {
 #ifndef DISABLE_TRACK_KLT
       trackFEATS = std::shared_ptr<TrackBase>(new TrackKLT(state->_cam_intrinsics_cameras, init_max_features,
                                                           state->_options.max_aruco_features, params.use_stereo, params.histogram_method,
@@ -480,6 +500,11 @@ void VioManager::feed_measurement_batch_imu(const std::vector<ov_core::ImuData>&
 
     // Use batch methods for each component
     propagator->feed_imu_batch(processed_messages, oldest_time);
+
+    // A gyro-aided tracker predicts where each track went
+    if (track_with_gyro)
+        for (const auto &msg : processed_messages)
+            trackFEATS->feed_imu(msg.timestamp, msg.wm(0), msg.wm(1), msg.wm(2));
 
     if (!is_initialized_vio) {
         initializer->feed_imu_batch(processed_messages, oldest_time);
@@ -894,6 +919,10 @@ void VioManager::feed_measurement_imu(const ov_core::ImuData &message) {
   }
   propagator->feed_imu(message, oldest_time);
 
+  // A gyro-aided tracker predicts where each track went
+  if (track_with_gyro)
+    trackFEATS->feed_imu(message.timestamp, message.wm(0), message.wm(1), message.wm(2));
+
   // Push back to our initializer
   if (!is_initialized_vio) {
     initializer->feed_imu(message, oldest_time);
@@ -1090,7 +1119,16 @@ ov_core::CameraData VioManager::track_camera(const ov_core::CameraData &message_
   }
 
 
-  // Perform our feature tracking!
+  // Perform our feature tracking! A gyro-aided tracker gets the current camera rotations and,
+  // once initialized, the gyro bias.
+  if (track_with_gyro) {
+    for (const auto &calib : state->_calib_IMUtoCAM)
+      trackFEATS->set_cam_imu_rotation(calib.first, calib.second->Rot());
+    if (is_initialized_vio) {
+      const Eigen::Vector3d bg = state->_imu->bias_g();
+      trackFEATS->set_gyro_bias(bg(0), bg(1), bg(2));
+    }
+  }
   trackFEATS->feed_new_camera(message);
   for (int camera : message.sensor_ids)
     tracked_camera_times.at(static_cast<size_t>(camera)) = message.timestamp;
