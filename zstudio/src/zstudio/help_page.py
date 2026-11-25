@@ -59,7 +59,7 @@ HTML = """
 </table>
 
 <a name="open"></a><h1>Opening data</h1>
-<p><b>Open</b> (top right) accepts <code>.bag</code>, <code>.db3</code>, <code>.mcap</code>, a bag's <code>metadata.yaml</code>, a log's <code>info.json</code>, <code>session.bin</code> and <code>report.json</code>; <b>Log folder…</b> opens a voxl-logger directory or a ROS 2 bag folder. <b>Connect sensors…</b> subscribes to live ROS 2 / ROS 1 topics, or, with the <b>D455 (direct)</b> transport, reads a RealSense D455 without ROS from <code>sudo zstudio_d455_bridge</code>: VIO then runs live, Calibrate offers a guided <b>Live D455</b> session, and <b>Record session</b> writes a ROS 2 bag.</p>
+<p><b>Open</b> (top right) accepts <code>.bag</code>, <code>.db3</code>, <code>.mcap</code>, a bag's <code>metadata.yaml</code>, a log's <code>info.json</code>, <code>session.bin</code> and <code>report.json</code>; <b>Log folder…</b> opens a voxl-logger directory or a ROS 2 bag folder. <b>Connect sensors…</b> subscribes to live ROS 2 / ROS 1 topics, or reads a <b>RealSense D455</b> without ROS from <code>sudo zstudio_d455_bridge</code>, with the cameras, IMU rates and sampling, and brightness chosen in the dialog: VIO then runs live, Calibrate offers a guided <b>Live D455</b> session, and <b>Record session</b> writes a ROS 2 bag.</p>
 <p>Before a log loads you choose its channels: pipes come from <code>info.json</code>, topics from the bag metadata. Everything supported starts checked; uncheck heavy image topics you don't need and large bags load faster. You can change the selection later from Inspect → <b>Channels…</b>.</p>
 <p class="muted">Bags are read with the pure-Python <code>rosbags</code> package — no sourced ROS needed (<code>pip install rosbags</code>).</p>
 

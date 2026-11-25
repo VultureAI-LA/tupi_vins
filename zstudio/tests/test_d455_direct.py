@@ -532,15 +532,15 @@ class SourceRobustness(unittest.TestCase):
 
 
 class DialogTest(unittest.TestCase):
-    def test_saved_ir_setup_survives_reopening_the_dialog(self):
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PyQt5.QtWidgets import QApplication
-        from zstudio.dialogs import SourceDialog
-        from zstudio.sources import SourceSettings
+    """Connect sensors: the D455 page keeps cameras, IMU and brightness choices."""
 
-        app = qt_app()
+    def test_saved_d455_setup_round_trips(self):
+        from zstudio.dialogs import SourceDialog
+        from zstudio.sources import D455_DIRECT, SourceSettings
+
+        qt_app()
         saved = SourceSettings(
-            transport="D455 (direct)",
+            transport=D455_DIRECT,
             camera_name="Left IR",
             image_topic="d455://infra1",
             info_topic="d455://infra1",
@@ -548,15 +548,57 @@ class DialogTest(unittest.TestCase):
             extra_cameras=[
                 {"camera_name": "Right IR", "image_topic": "d455://infra2", "info_topic": "d455://infra2"}
             ],
+            d455_gyro_hz=200,
+            d455_accel_hz=100,
+            d455_imu_method="copy",
+            d455_exposure="fixed",
+            d455_exposure_ms=8.0,
+            d455_gain=40,
         )
         dialog = SourceDialog(saved)
+        self.addCleanup(dispose, dialog)
+        self.assertFalse(dialog.d455_rgb.isChecked())
+        self.assertTrue(dialog.d455_ir.isChecked())
+        settings = dialog.settings()
+        self.assertEqual([c["image_topic"] for c in settings.camera_sources()], ["d455://infra1", "d455://infra2"])
+        self.assertEqual(
+            settings.d455_bridge_args(),
+            ["--gyro-fps", "200", "--accel-fps", "100", "--imu-method", "copy", "--ir", "--no-color",
+             "--exposure-ms", "8", "--fixed-exposure", "--gain", "40"],
+        )
+        # A detour through ROS keeps the D455 choices; ROS edits stay on the ROS page.
+        dialog.kind.set_value("ROS 2", emit=True)
+        dialog.fields["image_topic"].setCurrentText("/camera/image_raw")
+        ros = dialog.settings()
+        self.assertEqual((ros.transport, ros.image_topic), ("ROS 2", "/camera/image_raw"))
+        self.assertEqual(ros.d455_imu_method, "copy")
+        dialog.kind.set_value(D455_DIRECT, emit=True)
         topics = [c["image_topic"] for c in dialog.settings().camera_sources()]
         self.assertEqual(topics, ["d455://infra1", "d455://infra2"])
-        dialog.transport.setCurrentText("ROS 2")
-        dialog.fields["image_topic"].setCurrentText("/camera/image_raw")
-        dialog.transport.setCurrentText("D455 (direct)")
-        self.assertEqual(dialog.settings().image_topic, "d455://color")
-        dispose(dialog)
+
+    def test_d455_defaults_choices_and_validation(self):
+        from zstudio.dialogs import SourceDialog
+        from zstudio.sources import D455_DIRECT, SourceSettings
+
+        qt_app()
+        dialog = SourceDialog(SourceSettings(transport=D455_DIRECT))  # ROS topics: RGB by default
+        self.addCleanup(dispose, dialog)
+        settings = dialog.settings()
+        self.assertEqual(settings.image_topic, "d455://color")
+        self.assertEqual(
+            settings.d455_bridge_args(),
+            ["--gyro-fps", "400", "--accel-fps", "200", "--imu-method", "interpolate",
+             "--exposure-ms", "10", "--max-exposure-ms", "20"],
+        )
+        self.assertIn("400 IMU samples", dialog.d455_imu_rate.hint.text())
+        dialog.d455_method.set_value("copy", emit=True)
+        self.assertIn("600", dialog.d455_imu_rate.hint.text())
+        dialog.d455_exposure.set_value("camera", emit=True)
+        self.assertTrue(dialog.d455_exposure_field.isHidden())
+        self.assertEqual(dialog.settings().d455_bridge_args()[-1], "--auto-exposure")
+        dialog.d455_rgb.setChecked(False)
+        with self.assertRaises(ValueError):
+            dialog.settings()  # no camera chosen
 
 
 class ConfigBridge:

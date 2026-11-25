@@ -1,245 +1,505 @@
-"""Sensor setup kept separate from calibration and transport-independent viewing."""
+"""Connect sensors: where the camera and IMU data come from.
+
+Choose the source first; each source has its own short form. A RealSense D455
+needs no ROS: zstudio talks to ``zstudio_d455_bridge``, which streams with the
+camera, IMU and brightness settings chosen here (sent each time zstudio
+connects). ROS sources choose topics. Expert settings (timing, IMU noise, the
+helper's port) wait under Advanced.
+"""
 
 import os
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QComboBox,
+    QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
-    QFormLayout,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
-    QTabWidget,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+
+from .d455_direct import ACCEL_RATES, GYRO_RATES, IMU_NOISE, IMU_TOPIC
 from .sources import D455_DIRECT, SourceSettings, TopicDiscovery
-from .widgets import MUTED, label
+from .widgets import MUTED, Expander, OptionCards, button, field, font, label, row, section
+
+BRIDGE_COMMAND = "sudo zstudio_d455_bridge"
+NOISE_FIELDS = (
+    ("sigma_w", "Gyroscope white noise", "rad/s/√Hz"),
+    ("sigma_wb", "Gyroscope bias random walk", "rad/s²/√Hz"),
+    ("sigma_a", "Accelerometer white noise", "m/s²/√Hz"),
+    ("sigma_ab", "Accelerometer bias random walk", "m/s³/√Hz"),
+)
+D455_CAMERAS = {"d455://color": "RGB", "d455://infra1": "Left IR", "d455://infra2": "Right IR"}
+
+
+def _noise_spin(value):
+    spin = QDoubleSpinBox()
+    spin.setDecimals(9)
+    spin.setRange(0.000000001, 100.0)
+    spin.setSingleStep(0.00001)
+    spin.setValue(value)
+    return spin
+
+
+def _rates(combo, rates, current):
+    combo.clear()
+    for rate in sorted(set(int(r) for r in rates) | {int(current)}, reverse=True):
+        combo.addItem(f"{rate} Hz", rate)
+    combo.setCurrentIndex(max(0, combo.findData(int(current))))
 
 
 class SourceDialog(QDialog):
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, parent=None, device=None):
+        """``device`` is the D455 helper's last HELLO (what the camera offers), when known."""
         super().__init__(parent)
         self.setWindowTitle("Connect sensors")
-        self.setMinimumWidth(590)
+        self.setMinimumSize(660, 720)
+        self.saved = settings
+        self.device = dict(device or {})
         self.fields = {}
         self.discovery = None
+        self.bridge_port = settings.bridge_port
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(25, 25, 25, 25)
-        layout.setSpacing(18)
-        layout.addWidget(label("Your sensors. One workspace.", 19, bold=True))
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        layout.addWidget(label("Connect sensors", 19, bold=True))
         subtitle = label(
-            "View topics live, then record with the default OpenVINS TrackKLT frontend.",
+            "Choose where the camera and IMU data come from. zstudio shows them live, "
+            "records them, and runs VIO and calibration on them.",
             10,
             MUTED,
         )
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
-        tabs = QTabWidget()
-        layout.addWidget(tabs)
-        page = QWidget()
-        form = QFormLayout(page)
-        form.setContentsMargins(18, 20, 18, 20)
-        form.setSpacing(14)
-        self.transport = QComboBox()
-        self.transport.addItems(["ROS 2", "ROS 1", D455_DIRECT])
-        self.transport.setCurrentText(settings.transport)
-        self.transport.setToolTip(
-            "D455 (direct): no ROS. Start the camera helper first with "
-            "sudo zstudio_d455_bridge. Live view, live VIO, and recording to a ROS 2 bag "
-            "for calibration; no ROS installation needed."
+        self.kind = OptionCards(
+            (
+                ("RealSense D455", D455_DIRECT, "Over USB, no ROS. A small helper drives the camera."),
+                ("ROS 2", "ROS 2", "Image, CameraInfo and IMU topics from a ROS 2 graph."),
+                ("ROS 1", "ROS 1", "The same topics from a ROS 1 master."),
+            )
         )
-        form.addRow("Transport", self.transport)
-        self.bridge_port = settings.bridge_port
-        self.camera_name = QLineEdit(settings.camera_name)
-        form.addRow("Camera name", self.camera_name)
-        self.reliable_images = QCheckBox("Request reliable image delivery")
-        self.reliable_images.setChecked(settings.reliable_images)
-        self.reliable_images.setToolTip(
-            "ROS 2 only. Enable when the image publisher offers reliable QoS, including the D455 bridge."
-        )
-        form.addRow("Image delivery", self.reliable_images)
-        for key, title in (
-            ("image_topic", "Camera image"),
-            ("info_topic", "Camera info"),
-            ("imu_topic", "Raw IMU"),
-            ("tracks_topic", "Feature overlay"),
-        ):
-            field = QComboBox()
-            field.setEditable(True)
-            field.addItem(getattr(settings, key))
-            field.setMinimumWidth(340)
-            self.fields[key] = field
-            form.addRow(title, field)
-        self.discover_button = QPushButton("Discover published topics")
-        self.discover_button.clicked.connect(self._discover)
-        form.addRow("ROS graph", self.discover_button)
-        self.discovery_status = label("Select a topic or type its name.", 9, MUTED)
-        self.discovery_status.setWordWrap(True)
-        form.addRow(self.discovery_status)
-        note = label(
-            f"ROS_DOMAIN_ID: {os.environ.get('ROS_DOMAIN_ID', '0')}   ·   Sensor-data QoS\n"
-            "Use a raw Image topic and its matching CameraInfo.\n"
-            "Feature overlays are published by ov_zcalib_capture while recording.",
-            9,
-            MUTED,
-        )
-        note.setWordWrap(True)
-        form.addRow(note)
-        tabs.addTab(page, "Topics")
-        page = QWidget()
-        form = QFormLayout(page)
-        form.setContentsMargins(18, 20, 18, 20)
-        form.setSpacing(14)
-        self.reference = QComboBox()
-        self.reference.addItem("Center-row mid-exposure (use verbatim)", "center")
-        self.reference.addItem("Start of exposure (convert once)", "start")
-        self.reference.setCurrentIndex(
-            0 if settings.timestamp_reference == "center" else 1
-        )
-        form.addRow("Image timestamp", self.reference)
-        for key, title in (
-            ("readout_s", "Hardware readout · ms"),
-            ("exposure_s", "Exposure · ms"),
-        ):
-            field = QDoubleSpinBox()
-            field.setRange(0, 1000)
-            field.setDecimals(6)
-            field.setValue(getattr(settings, key) * 1000)
-            self.fields[key] = field
-            form.addRow(title, field)
-        features = QSpinBox()
-        features.setRange(20, 2000)
-        features.setValue(settings.max_features)
-        self.fields["max_features"] = features
-        form.addRow("Maximum features", features)
-        note = label(
-            "Readout is a measured sensor property and stays fixed.\n"
-            "Start-of-exposure stamps gain (readout + exposure) / 2.\n"
-            "Use center stamps for publishers that already apply this correction.\n"
-            "The exposure setting assumes constant exposure during capture.",
-            9,
-            MUTED,
-        )
-        note.setWordWrap(True)
-        form.addRow(note)
-        tabs.addTab(page, "Timing + tracker")
-        page = QWidget()
-        extra_layout = QVBoxLayout(page)
-        extra_layout.setContentsMargins(18, 20, 18, 20)
-        note = label(
-            "Record every camera with the shared IMU. Each camera keeps its own geometry and exposure timeline.",
-            10,
-            MUTED,
-        )
-        note.setWordWrap(True)
-        extra_layout.addWidget(note)
-        self.extra_table = QTableWidget(0, 6)
-        self.extra_table.setHorizontalHeaderLabels(
-            [
-                "Name",
-                "Image topic",
-                "CameraInfo topic",
-                "Readout ms",
-                "Exposure ms",
-                "Stamp",
-            ]
-        )
-        self.extra_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeToContents
-        )
-        self.extra_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.extra_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        extra_layout.addWidget(self.extra_table)
-        controls = QHBoxLayout()
-        add = QPushButton("Add camera")
-        add.clicked.connect(lambda: self._add_camera())
-        remove = QPushButton("Remove selected")
-        remove.clicked.connect(
-            lambda: self.extra_table.removeRow(self.extra_table.currentRow())
-        )
-        preset = QPushButton("D455 · stereo + RGB")
-        preset.clicked.connect(self._d455)
-        for control in (add, remove, preset):
-            controls.addWidget(control)
-        extra_layout.addLayout(controls)
-        note = label(
-            "D455 preset uses exposure-centered topics from ov_zcalib_realsense_bridge. Left/right IR are already rectified by D4; the bridge rectifies RGB with its full CameraInfo model.",
-            9,
-            MUTED,
-        )
-        note.setWordWrap(True)
-        extra_layout.addWidget(note)
-        tabs.addTab(page, "Additional cameras")
-        for camera in settings.camera_sources()[1:]:
-            self._add_camera(camera)
-        page = QWidget()
-        form = QFormLayout(page)
-        form.setContentsMargins(18, 20, 18, 20)
-        form.setSpacing(14)
-        for key, title in (
-            ("sigma_w", "Gyro white noise"),
-            ("sigma_wb", "Gyro bias random walk"),
-            ("sigma_a", "Accel white noise"),
-            ("sigma_ab", "Accel bias random walk"),
-        ):
-            field = QDoubleSpinBox()
-            field.setDecimals(9)
-            field.setRange(0.000000001, 100.0)
-            field.setSingleStep(0.00001)
-            field.setValue(getattr(settings, key))
-            self.fields[key] = field
-            form.addRow(title, field)
-        note = label(
-            "Continuous-time densities in Kalibr-chain units.\n"
-            "Set these from your IMU's Allan characterization. Values are\n"
-            "recorded with the session and used for calibration weighting.",
-            9,
-            MUTED,
-        )
-        note.setWordWrap(True)
-        form.addRow(note)
-        tabs.addTab(page, "IMU weighting")
-        self.transport.currentTextChanged.connect(self._transport_changed)
-        self._transport_changed(self.transport.currentText())
+        layout.addWidget(self.kind)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._scroll(self._d455_page(settings)))
+        self.pages.addWidget(self._scroll(self._ros_page(settings)))
+        layout.addWidget(self.pages, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
-        buttons.button(QDialogButtonBox.Ok).setText("Connect sensors")
+        buttons.button(QDialogButtonBox.Ok).setText("Connect")
         buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.kind.changed.connect(self._kind_changed)
+        transport = settings.transport if settings.transport in ("ROS 2", "ROS 1") else D455_DIRECT
+        self.kind.set_value(transport)
+        self._kind_changed(transport)
 
-    def _transport_changed(self, transport):
-        direct = transport == D455_DIRECT
-        self.discover_button.setEnabled(not direct)
-        self.reliable_images.setEnabled(not direct)
-        if direct and not self.fields["image_topic"].currentText().startswith("d455://"):
-            self._d455()  # coming from a ROS setup; a saved D455 setup (e.g. --ir) is kept
+    @staticmethod
+    def _scroll(page):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
 
-    def settings(self):
+    def _kind_changed(self, kind):
+        self.pages.setCurrentIndex(0 if kind == D455_DIRECT else 1)
+        self.reliable_images.setVisible(kind == "ROS 2")
+
+    # -- RealSense D455 -------------------------------------------------------------
+    def _d455_page(self, settings):
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 6, 0)
+        box.setSpacing(14)
+        mine = settings.transport == D455_DIRECT
+        topics = {cam["image_topic"] for cam in settings.camera_sources()} if mine else set()
+        if not topics & set(D455_CAMERAS):
+            topics = {"d455://color"}  # the D455 default: RGB
+
+        helper = section(
+            "Camera helper",
+            "macOS lets only root open the camera, so a small helper streams it to zstudio. "
+            "Start it once in a terminal; it keeps running between sessions and takes the "
+            "settings below each time zstudio connects.",
+        )
+        command = QLabel(BRIDGE_COMMAND)
+        command.setObjectName("command")
+        command.setFont(font(10, mono=True))
+        command.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.copy_button = button("Copy", self._copy_command)
+        line = QHBoxLayout()
+        line.setSpacing(10)
+        line.addWidget(command, 1)
+        line.addWidget(self.copy_button, 0)
+        helper.box.addLayout(line)
+        device = self.device
+        if device.get("name"):
+            seen = label(
+                f"Last connected: {device.get('name')} {device.get('serial', '')} · firmware "
+                f"{device.get('firmware', '?')}",
+                9,
+                MUTED,
+            )
+            seen.setWordWrap(True)
+            helper.box.addWidget(seen)
+        box.addWidget(helper)
+
+        cameras = section("Cameras", "Rectified to an ideal pinhole camera before tracking.")
+        self.d455_rgb = QCheckBox("RGB · 640×480 at 30 Hz, global shutter")
+        self.d455_rgb.setChecked("d455://color" in topics)
+        self.d455_ir = QCheckBox("Infrared pair · left and right, rectified by the camera")
+        self.d455_ir.setChecked(bool(topics & {"d455://infra1", "d455://infra2"}))
+        if device and not device.get("offers", {}).get("infrared", True):
+            self.d455_ir.setEnabled(False)
+            self.d455_ir.setToolTip("This camera reports no infrared streams.")
+        for check in (self.d455_rgb, self.d455_ir):
+            cameras.box.addWidget(check)
+        note = label(
+            "The infrared dot projector stays off: its static dots would confuse tracking.", 8.5, MUTED
+        )
+        note.setWordWrap(True)
+        cameras.box.addWidget(note)
+        box.addWidget(cameras)
+
+        imu = section("IMU", "How the D455's gyroscope and accelerometer become one IMU stream.")
+        offers = device.get("offers", {})
+        self.d455_gyro = QComboBox()
+        _rates(self.d455_gyro, offers.get("gyro_hz") or GYRO_RATES, settings.d455_gyro_hz)
+        self.d455_accel = QComboBox()
+        _rates(self.d455_accel, offers.get("accel_hz") or ACCEL_RATES, settings.d455_accel_hz)
+        rates = QHBoxLayout()
+        rates.setSpacing(12)
+        rates.addWidget(field("Gyroscope rate", self.d455_gyro), 1)
+        rates.addWidget(field("Accelerometer rate", self.d455_accel), 1)
+        imu.box.addLayout(rates)
+        self.d455_method = OptionCards(
+            (
+                (
+                    "Interpolate",
+                    "interpolate",
+                    "The accelerometer is interpolated to every gyroscope sample: one evenly "
+                    "spaced stream. Recommended.",
+                ),
+                (
+                    "Copy",
+                    "copy",
+                    "Every gyroscope and accelerometer sample, each with the other's latest "
+                    "value (realsense-ros \"copy\").",
+                ),
+            )
+        )
+        self.d455_method.set_value(settings.d455_imu_method)
+        self.d455_imu_rate = field("Sampling", self.d455_method, " ")
+        imu.box.addWidget(self.d455_imu_rate)
+        for widget in (self.d455_gyro, self.d455_accel):
+            widget.currentIndexChanged.connect(lambda *_: self._imu_changed())
+        self.d455_method.changed.connect(lambda *_: self._imu_changed())
+        box.addWidget(imu)
+
+        image = section("Brightness", "How the RGB camera's exposure is chosen.")
+        self.d455_exposure = OptionCards(
+            (
+                (
+                    "Bright and sharp",
+                    "auto-gain",
+                    "Short exposure; the helper raises gain, then exposure up to a limit. "
+                    "Recommended for VIO and calibration.",
+                ),
+                ("Fixed", "fixed", "Exactly the exposure and gain set here, for steady lighting."),
+                (
+                    "Camera automatic",
+                    "camera",
+                    "The camera's own auto-exposure: bright, but long exposures blur motion.",
+                ),
+            )
+        )
+        self.d455_exposure.set_value(settings.d455_exposure)
+        image.box.addWidget(self.d455_exposure)
+        self.d455_exposure_ms = QDoubleSpinBox()
+        self.d455_max_exposure_ms = QDoubleSpinBox()
+        for spin, value in (
+            (self.d455_exposure_ms, settings.d455_exposure_ms),
+            (self.d455_max_exposure_ms, settings.d455_max_exposure_ms),
+        ):
+            spin.setRange(0.1, 33.3)
+            spin.setDecimals(1)
+            spin.setSingleStep(0.5)
+            spin.setSuffix(" ms")
+            spin.setValue(value)
+        self.d455_gain = QSpinBox()
+        self.d455_gain.setRange(-1, 128)
+        self.d455_gain.setSpecialValueText("Camera default")
+        self.d455_gain.setValue(settings.d455_gain)
+        values = QHBoxLayout()
+        values.setSpacing(12)
+        self.d455_exposure_field = field("Exposure", self.d455_exposure_ms)
+        self.d455_longest_field = field("Longest exposure", self.d455_max_exposure_ms)
+        self.d455_gain_field = field("Gain", self.d455_gain)
+        for widget in (self.d455_exposure_field, self.d455_longest_field, self.d455_gain_field):
+            values.addWidget(widget, 1)
+        image.box.addLayout(values)
+        self.d455_exposure_hint = label("", 8.5, MUTED)
+        self.d455_exposure_hint.setWordWrap(True)
+        image.box.addWidget(self.d455_exposure_hint)
+        self.d455_exposure.changed.connect(lambda *_: self._exposure_changed())
+        box.addWidget(image)
+
+        advanced = Expander("Advanced")
+        self.d455_port = QSpinBox()
+        self.d455_port.setRange(1024, 65535)
+        self.d455_port.setValue(settings.bridge_port)
+        advanced.body.addWidget(
+            field("Helper port", self.d455_port, "Must match the helper's --port (47455 by default).")
+        )
+        noise = section(
+            "IMU noise for calibration",
+            "Continuous-time densities that weight the IMU against the camera. The D455 values "
+            "are the upstream OpenVINS rs_d455 densities, inflated like the production presets.",
+        )
+        self.d455_noise = {}
+        grid = QVBoxLayout()
+        grid.setSpacing(10)
+        defaults = dict(zip(("sigma_w", "sigma_wb", "sigma_a", "sigma_ab"), IMU_NOISE))
+        for key, title, unit in NOISE_FIELDS:
+            spin = _noise_spin(getattr(settings, key) if mine else defaults[key])
+            self.d455_noise[key] = spin
+            grid.addWidget(field(f"{title} · {unit}", spin))
+        noise.box.addLayout(grid)
+        noise.box.addWidget(
+            button(
+                "Use the D455 values",
+                lambda: [self.d455_noise[k].setValue(v) for k, v in defaults.items()],
+            ),
+            0,
+            Qt.AlignLeft,
+        )
+        advanced.body.addWidget(noise)
+        box.addWidget(advanced)
+        box.addStretch()
+        self._imu_changed()
+        self._exposure_changed()
+        return page
+
+    def _copy_command(self):
+        QApplication.clipboard().setText(BRIDGE_COMMAND)
+        self.copy_button.setText("Copied")
+
+    def _imu_changed(self):
+        gyro, accel = self.d455_gyro.currentData() or 0, self.d455_accel.currentData() or 0
+        if self.d455_method.value() == "copy":
+            text = f"zstudio receives about {gyro + accel} IMU samples per second, unevenly spaced."
+        else:
+            text = f"zstudio receives {gyro} IMU samples per second, evenly spaced."
+        self.d455_imu_rate.hint.setText(text)
+        self.d455_imu_rate.hint.setVisible(True)
+
+    def _exposure_changed(self):
+        mode = self.d455_exposure.value()
+        self.d455_exposure_field.setVisible(mode != "camera")
+        self.d455_longest_field.setVisible(mode == "auto-gain")
+        self.d455_gain_field.setVisible(mode == "fixed")
+        self.d455_exposure_hint.setText(
+            {
+                "auto-gain": "Stamps stay at the exposure center. Raise the longest exposure in dim "
+                "rooms; it trades brightness for motion blur.",
+                "fixed": "Stamps stay at the exposure center. Too dark an image costs features and "
+                "makes VIO drift.",
+                "camera": "Stamps are the camera's frame times, not exposure centers; calibration "
+                "then estimates a larger time offset.",
+            }[mode]
+        )
+
+    def _d455_settings(self):
+        chosen = []
+        if self.d455_rgb.isChecked():
+            chosen.append("d455://color")
+        if self.d455_ir.isChecked():
+            chosen += ["d455://infra1", "d455://infra2"]
+        if not chosen:
+            raise ValueError("Choose at least one camera.")
+        saved = self.saved
+        return SourceSettings(
+            transport=D455_DIRECT,
+            camera_name=D455_CAMERAS[chosen[0]],
+            image_topic=chosen[0],
+            info_topic=chosen[0],
+            imu_topic=IMU_TOPIC,
+            tracks_topic=saved.tracks_topic,
+            readout_s=0.0,
+            exposure_s=0.0,
+            timestamp_reference="center",
+            max_features=saved.max_features,
+            extra_cameras=[
+                {"camera_name": D455_CAMERAS[t], "image_topic": t, "info_topic": t} for t in chosen[1:]
+            ],
+            reliable_images=False,
+            bridge_port=self.d455_port.value(),
+            d455_gyro_hz=int(self.d455_gyro.currentData()),
+            d455_accel_hz=int(self.d455_accel.currentData()),
+            d455_imu_method=self.d455_method.value(),
+            d455_exposure=self.d455_exposure.value(),
+            d455_exposure_ms=self.d455_exposure_ms.value(),
+            d455_max_exposure_ms=self.d455_max_exposure_ms.value(),
+            d455_gain=self.d455_gain.value(),
+            **{key: spin.value() for key, spin in self.d455_noise.items()},
+        )
+
+    # -- ROS ------------------------------------------------------------------------
+    def _ros_page(self, settings):
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 6, 0)
+        box.setSpacing(14)
+        mine = settings.transport in ("ROS 2", "ROS 1")
+        defaults = SourceSettings()
+        source = settings if mine else defaults
+
+        topics = section("Topics", "A raw Image topic, its matching CameraInfo, and the IMU.")
+        self.camera_name = QLineEdit(source.camera_name)
+        topics.box.addWidget(field("Camera name", self.camera_name))
+        for key, title, hint in (
+            ("image_topic", "Camera image", "sensor_msgs/Image, raw (not compressed)."),
+            ("info_topic", "Camera info", "sensor_msgs/CameraInfo of that camera."),
+            ("imu_topic", "IMU", "sensor_msgs/Imu with angular velocity and linear acceleration."),
+        ):
+            combo = QComboBox()
+            combo.setEditable(True)
+            combo.addItem(getattr(source, key))
+            self.fields[key] = combo
+            topics.box.addWidget(field(title, combo, hint))
+        self.discover_button = QPushButton("Discover topics")
+        self.discover_button.clicked.connect(self._discover)
+        self.discovery_status = label(
+            f"Lists the published topics (ROS_DOMAIN_ID {os.environ.get('ROS_DOMAIN_ID', '0')}).",
+            9,
+            MUTED,
+        )
+        self.discovery_status.setWordWrap(True)
+        discover = QHBoxLayout()
+        discover.setSpacing(10)
+        discover.addWidget(self.discover_button, 0)
+        discover.addWidget(self.discovery_status, 1)
+        topics.box.addLayout(discover)
+        self.reliable_images = QCheckBox("Request reliable image delivery (ROS 2)")
+        self.reliable_images.setChecked(source.reliable_images)
+        self.reliable_images.setToolTip(
+            "Enable when the image publisher offers reliable QoS, including the D455 ROS bridge."
+        )
+        topics.box.addWidget(self.reliable_images)
+        box.addWidget(topics)
+
+        more = section(
+            "More cameras",
+            "Recorded with the shared IMU; each camera keeps its own geometry and exposure timing.",
+        )
+        self.extra_table = QTableWidget(0, 6)
+        self.extra_table.setHorizontalHeaderLabels(
+            ["Name", "Image topic", "CameraInfo topic", "Readout ms", "Exposure ms", "Stamp"]
+        )
+        header = self.extra_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.extra_table.setMinimumHeight(120)
+        more.box.addWidget(self.extra_table)
+        add = button("Add camera", lambda: self._add_camera())
+        remove = button("Remove selected", lambda: self.extra_table.removeRow(self.extra_table.currentRow()))
+        preset = button("D455 ROS bridge · stereo + RGB", self._d455_ros_preset)
+        preset.setToolTip(
+            "Topics of ov_zcalib_realsense_bridge: exposure-centered, IR pair D4-rectified, RGB "
+            "rectified with its full CameraInfo model."
+        )
+        more.box.addLayout(row(add, remove, None, preset))
+        box.addWidget(more)
+        if mine:
+            for camera in settings.camera_sources()[1:]:
+                self._add_camera(camera)
+
+        advanced = Expander("Advanced")
+        timing = section("Timing", "How image stamps relate to the exposure.")
+        self.reference = QComboBox()
+        self.reference.addItem("Center-row mid-exposure (use as is)", "center")
+        self.reference.addItem("Start of exposure (shift by (readout + exposure) / 2)", "start")
+        self.reference.setCurrentIndex(0 if source.timestamp_reference == "center" else 1)
+        timing.box.addWidget(field("Image timestamp", self.reference))
+        for key, title in (("readout_s", "Hardware readout"), ("exposure_s", "Exposure")):
+            spin = QDoubleSpinBox()
+            spin.setRange(0, 1000)
+            spin.setDecimals(3)
+            spin.setSuffix(" ms")
+            spin.setValue(getattr(source, key) * 1000)
+            self.fields[key] = spin
+        timing.box.addLayout(
+            row(
+                field("Hardware readout", self.fields["readout_s"], "Measured sensor property."),
+                field("Exposure", self.fields["exposure_s"], "Assumed constant while recording."),
+            )
+        )
+        advanced.body.addWidget(timing)
+        tracker = section("Recording", "What ov_zcalib_capture tracks while recording.")
+        features = QSpinBox()
+        features.setRange(20, 2000)
+        features.setValue(source.max_features)
+        self.fields["max_features"] = features
+        tracks = QComboBox()
+        tracks.setEditable(True)
+        tracks.addItem(source.tracks_topic)
+        self.fields["tracks_topic"] = tracks
+        tracker.box.addLayout(
+            row(
+                field("Features per camera", features),
+                field("Feature overlay topic", tracks, "Published by ov_zcalib_capture."),
+            )
+        )
+        advanced.body.addWidget(tracker)
+        noise = section("IMU noise for calibration", "Continuous-time densities (Kalibr chain units).")
+        for key, title, unit in NOISE_FIELDS:
+            spin = _noise_spin(getattr(source, key))
+            self.fields[key] = spin
+            noise.box.addWidget(field(f"{title} · {unit}", spin))
+        advanced.body.addWidget(noise)
+        box.addWidget(advanced)
+        box.addStretch()
+        return page
+
+    def _ros_settings(self):
         values = {
-            key: field.currentText().strip()
-            if isinstance(field, QComboBox)
-            else field.value()
-            for key, field in self.fields.items()
+            key: widget.currentText().strip() if isinstance(widget, QComboBox) else widget.value()
+            for key, widget in self.fields.items()
         }
         values["readout_s"] /= 1000
         values["exposure_s"] /= 1000
+        saved = self.saved
         return SourceSettings(
-            transport=self.transport.currentText(),
+            transport=self.kind.value(),
             timestamp_reference=self.reference.currentData(),
             camera_name=self.camera_name.text().strip() or "Camera 00",
             extra_cameras=self._extra_settings(),
             reliable_images=self.reliable_images.isChecked(),
             bridge_port=self.bridge_port,
+            # The D455 page's choices are kept for the next time it is used.
+            d455_gyro_hz=saved.d455_gyro_hz,
+            d455_accel_hz=saved.d455_accel_hz,
+            d455_imu_method=saved.d455_imu_method,
+            d455_exposure=saved.d455_exposure,
+            d455_exposure_ms=saved.d455_exposure_ms,
+            d455_max_exposure_ms=saved.d455_max_exposure_ms,
+            d455_gain=saved.d455_gain,
             **values,
         )
 
@@ -247,52 +507,44 @@ class SourceDialog(QDialog):
         if self.extra_table.rowCount() >= 15:
             return
         camera = camera or {}
-        row = self.extra_table.rowCount()
-        self.extra_table.insertRow(row)
+        row_index = self.extra_table.rowCount()
+        self.extra_table.insertRow(row_index)
         self.extra_table.setItem(
-            row, 0, QTableWidgetItem(camera.get("camera_name", f"Camera {row + 1:02d}"))
+            row_index, 0, QTableWidgetItem(camera.get("camera_name", f"Camera {row_index + 1:02d}"))
         )
         for column, key in ((1, "image_topic"), (2, "info_topic")):
             topic = QComboBox()
             topic.setEditable(True)
             topic.addItem(camera.get(key, ""))
-            self.extra_table.setCellWidget(row, column, topic)
+            self.extra_table.setCellWidget(row_index, column, topic)
         for column, key in ((3, "readout_s"), (4, "exposure_s")):
             value = QDoubleSpinBox()
             value.setRange(0, 1000)
-            value.setDecimals(6)
+            value.setDecimals(3)
             value.setValue(camera.get(key, 0.0) * 1000)
-            self.extra_table.setCellWidget(row, column, value)
+            self.extra_table.setCellWidget(row_index, column, value)
         reference = QComboBox()
         reference.addItems(["center", "start"])
         reference.setCurrentText(camera.get("timestamp_reference", "center"))
-        self.extra_table.setCellWidget(row, 5, reference)
+        self.extra_table.setCellWidget(row_index, 5, reference)
 
     def _extra_settings(self):
         result = []
-        for row in range(self.extra_table.rowCount()):
+        for index in range(self.extra_table.rowCount()):
             result.append(
                 dict(
-                    camera_name=self.extra_table.item(row, 0).text().strip(),
-                    image_topic=self.extra_table.cellWidget(row, 1)
-                    .currentText()
-                    .strip(),
-                    info_topic=self.extra_table.cellWidget(row, 2)
-                    .currentText()
-                    .strip(),
-                    readout_s=self.extra_table.cellWidget(row, 3).value() / 1000,
-                    exposure_s=self.extra_table.cellWidget(row, 4).value() / 1000,
-                    timestamp_reference=self.extra_table.cellWidget(
-                        row, 5
-                    ).currentText(),
+                    camera_name=self.extra_table.item(index, 0).text().strip(),
+                    image_topic=self.extra_table.cellWidget(index, 1).currentText().strip(),
+                    info_topic=self.extra_table.cellWidget(index, 2).currentText().strip(),
+                    readout_s=self.extra_table.cellWidget(index, 3).value() / 1000,
+                    exposure_s=self.extra_table.cellWidget(index, 4).value() / 1000,
+                    timestamp_reference=self.extra_table.cellWidget(index, 5).currentText(),
                 )
             )
         return result
 
-    def _d455(self):
-        if self.transport.currentText() == D455_DIRECT:
-            self._d455_direct()
-            return
+    def _d455_ros_preset(self):
+        """Topics of ov_zcalib_realsense_bridge (ROS): IR pair plus RGB, exposure-centered."""
         self.reliable_images.setChecked(True)
         self.camera_name.setText("Left IR · D4 rectified")
         self.fields["image_topic"].setCurrentText("/zcalib/d455/infra1/image")
@@ -302,10 +554,7 @@ class SourceDialog(QDialog):
         self.fields["exposure_s"].setValue(10)
         self.reference.setCurrentIndex(0)
         self.extra_table.setRowCount(0)
-        for stream, name in (
-            ("infra2", "Right IR · D4 rectified"),
-            ("color", "RGB · rectified"),
-        ):
+        for stream, name in (("infra2", "Right IR · D4 rectified"), ("color", "RGB · rectified")):
             self._add_camera(
                 dict(
                     camera_name=name,
@@ -315,21 +564,18 @@ class SourceDialog(QDialog):
                 )
             )
 
-    def _d455_direct(self):
-        """zstudio_d455_bridge defaults: RGB plus IMU. Add d455://infra1 and
-        d455://infra2 cameras when the bridge runs with --ir."""
-        self.camera_name.setText("RGB")
-        self.fields["image_topic"].setCurrentText("d455://color")
-        self.fields["info_topic"].setCurrentText("d455://color")
-        self.fields["imu_topic"].setCurrentText("d455://imu")
-        self.fields["readout_s"].setValue(0)
-        self.fields["exposure_s"].setValue(0)
-        self.reference.setCurrentIndex(0)
-        self.extra_table.setRowCount(0)
+    # -- result ---------------------------------------------------------------------
+    def settings(self):
+        if self.kind.value() == D455_DIRECT:
+            return self._d455_settings()
+        return self._ros_settings()
 
     def accept(self):
         try:
-            self.settings().camera_sources()
+            settings = self.settings()
+            settings.camera_sources()
+            if settings.transport == D455_DIRECT:
+                settings.d455_bridge_args()
         except (TypeError, ValueError) as error:
             QMessageBox.warning(self, "Sensor settings", str(error))
             return
@@ -340,7 +586,7 @@ class SourceDialog(QDialog):
             return
         self.discover_button.setEnabled(False)
         self.discovery_status.setText("Discovering sensor topics…")
-        self.discovery = TopicDiscovery(self.transport.currentText(), self)
+        self.discovery = TopicDiscovery(self.kind.value(), self)
         self.discovery.found.connect(self._topics)
         self.discovery.problem.connect(
             lambda text: self.discovery_status.setText("Discovery unavailable: " + text)
@@ -357,32 +603,28 @@ class SourceDialog(QDialog):
         }
         matches = 0
         for key, suffix in suffixes.items():
-            field = self.fields[key]
-            current = field.currentText()
+            combo = self.fields[key]
+            current = combo.currentText()
             names = sorted(
-                name
-                for name, types in topics.items()
-                if any(typ.split("/")[-1] == suffix for typ in types)
+                name for name, types in topics.items() if any(typ.split("/")[-1] == suffix for typ in types)
             )
             matches += len(names)
-            field.clear()
-            field.addItems(list(dict.fromkeys([current] + names)))
-            field.setCurrentText(current)
-        for row in range(self.extra_table.rowCount()):
+            combo.clear()
+            combo.addItems(list(dict.fromkeys([current] + names)))
+            combo.setCurrentText(current)
+        for index in range(self.extra_table.rowCount()):
             for column, suffix in ((1, "Image"), (2, "CameraInfo")):
-                field = self.extra_table.cellWidget(row, column)
-                current = field.currentText()
+                combo = self.extra_table.cellWidget(index, column)
+                current = combo.currentText()
                 names = sorted(
                     name
                     for name, types in topics.items()
                     if any(typ.split("/")[-1] == suffix for typ in types)
                 )
-                field.clear()
-                field.addItems(list(dict.fromkeys([current] + names)))
-                field.setCurrentText(current)
-        self.discovery_status.setText(
-            f"Found {matches} matching sensor topics. Choose from the lists above."
-        )
+                combo.clear()
+                combo.addItems(list(dict.fromkeys([current] + names)))
+                combo.setCurrentText(current)
+        self.discovery_status.setText(f"Found {matches} matching topics; pick them from the lists.")
 
     def done(self, result):
         if self.discovery is not None and self.discovery.isRunning():

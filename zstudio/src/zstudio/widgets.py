@@ -4,7 +4,7 @@ from collections import deque
 import math
 
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -20,9 +20,11 @@ from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -977,6 +979,15 @@ QMenu::item:selected {{ background:{ACCENT}; color:#ffffff; }}
 QMenu::separator {{ height:1px; background:{LINE}; margin:4px 6px; }}
 QSplitter::handle {{ background:transparent; }}
 QDialogButtonBox QPushButton {{ min-width:72px; }}
+QPushButton#option {{ background:#242426; border:1px solid {LINE}; border-radius:10px; padding:0; text-align:left; }}
+QPushButton#option:hover:!checked {{ background:#2a2a2c; border-color:#545458; }}
+QPushButton#option:checked {{ background:rgba(10,132,255,0.16); border:1px solid {ACCENT}; }}
+QPushButton#option:focus {{ border:1px solid #4aa3ff; }}
+QPushButton#option:disabled {{ background:#222224; border-color:#2e2e30; }}
+QPushButton#disclosure {{ background:transparent; color:{MUTED}; padding:2px 0; font-weight:600; text-align:left; }}
+QPushButton#disclosure:hover {{ color:{TEXT}; background:transparent; }}
+QPushButton#disclosure:checked {{ color:{TEXT}; background:transparent; }}
+QLabel#command {{ background:#1a1a1c; color:{TEXT}; border:1px solid {LINE}; border-radius:7px; padding:7px 10px; }}
 """
 
 
@@ -1018,6 +1029,202 @@ class Segmented(QFrame):
         for b in self.buttons:
             if b.value == value:
                 b.setEnabled(enabled)
+
+
+class _OptionCard(QPushButton):
+    """One choice of an ``OptionCards``: a title over a short explanation."""
+
+    def __init__(self, title, description, value, parent=None):
+        super().__init__(parent)
+        self.setObjectName("option")
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.value = value
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(description)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 9, 12, 10)
+        layout.setSpacing(3)
+        self.title = label(title, 10, TEXT, True)
+        self.description = label(description, 8.5, MUTED)
+        self.description.setWordWrap(True)
+        for child in (self.title, self.description):
+            child.setAttribute(Qt.WA_TransparentForMouseEvents)
+            layout.addWidget(child)
+        layout.addStretch()
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def sizeHint(self):
+        return self.layout().sizeHint()
+
+    def minimumSizeHint(self):
+        hint = self.layout().minimumSize()
+        return QSize(min(hint.width(), 110), hint.height())
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self.layout().totalHeightForWidth(width)
+
+    def set_available(self, available):
+        self.setEnabled(available)
+        self.title.setStyleSheet(f"color:{TEXT if available else FAINT}; background:transparent; border:none;")
+        self.description.setStyleSheet(
+            f"color:{MUTED if available else FAINT}; background:transparent; border:none;"
+        )
+
+    def keyPressEvent(self, event):
+        step = {Qt.Key_Left: -1, Qt.Key_Up: -1, Qt.Key_Right: 1, Qt.Key_Down: 1}.get(event.key())
+        group = self.parentWidget()
+        if step and isinstance(group, OptionCards):
+            group.step(self, step)
+            return
+        super().keyPressEvent(event)
+
+
+class OptionCards(QWidget):
+    """A choice among a few options shown as cards, each a title and a one-line
+    explanation, so the choice explains itself. ``items`` are
+    ``(title, value, description)``. Same API as ``Segmented``: ``changed``
+    carries the selected value; arrow keys move between the cards."""
+
+    changed = pyqtSignal(object)
+
+    def __init__(self, items, columns=None, parent=None):
+        super().__init__(parent)
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(8)
+        columns = max(1, columns or len(items))
+        self.cards = []
+        for index, (title, value, description) in enumerate(items):
+            card = _OptionCard(title, description, value, self)
+            card.clicked.connect(lambda checked=False, v=value: self.set_value(v, emit=True))
+            layout.addWidget(card, index // columns, index % columns)
+            self.cards.append(card)
+        for column in range(columns):
+            layout.setColumnStretch(column, 1)
+        if self.cards:
+            self.cards[0].setChecked(True)
+
+    @property
+    def buttons(self):
+        """The cards (checkable buttons with ``.value``), as ``Segmented.buttons``."""
+        return self.cards
+
+    def value(self):
+        return next((c.value for c in self.cards if c.isChecked()), None)
+
+    def set_value(self, value, emit=False):
+        for card in self.cards:
+            card.setChecked(card.value == value)
+        if emit:
+            self.changed.emit(value)
+
+    def set_enabled_value(self, value, enabled):
+        for card in self.cards:
+            if card.value == value:
+                card.set_available(enabled)
+
+    def set_description(self, value, text):
+        for card in self.cards:
+            if card.value == value:
+                card.description.setText(text)
+                card.setAccessibleDescription(text)
+
+    def step(self, card, delta):
+        """Select the next available card in ``delta``'s direction (keyboard)."""
+        index = self.cards.index(card) + delta
+        while 0 <= index < len(self.cards) and not self.cards[index].isEnabled():
+            index += delta
+        if 0 <= index < len(self.cards):
+            self.set_value(self.cards[index].value, emit=True)
+            self.cards[index].setFocus(Qt.TabFocusReason)
+
+
+class Expander(QWidget):
+    """A section that opens on demand ("▸ Advanced"): expert settings stay one
+    click away without crowding the essentials. Add content to ``body``."""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, title, expanded=False, parent=None):
+        super().__init__(parent)
+        self.title = title
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.toggle = QPushButton()
+        self.toggle.setObjectName("disclosure")
+        self.toggle.setCheckable(True)
+        self.toggle.setCursor(Qt.PointingHandCursor)
+        self.toggle.clicked.connect(self.set_expanded)
+        layout.addWidget(self.toggle, 0, Qt.AlignLeft)
+        self.content = QWidget()
+        self.body = QVBoxLayout(self.content)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(14)
+        layout.addWidget(self.content)
+        self.set_expanded(expanded)
+
+    def expanded(self):
+        return self.toggle.isChecked()
+
+    def set_expanded(self, expanded):
+        expanded = bool(expanded)
+        self.toggle.setChecked(expanded)
+        self.toggle.setText(("▾  " if expanded else "▸  ") + self.title)
+        self.content.setVisible(expanded)
+        self.toggled.emit(expanded)
+
+
+def field(title, control, hint=""):
+    """A labelled control with an optional explanation under it. The returned
+    widget's ``hint`` label can be updated as the choice changes."""
+    host = QWidget()
+    box = QVBoxLayout(host)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(5)
+    if title:
+        heading = label(title, 9.5, TEXT, True)
+        heading.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)  # never soaks up spare height
+        box.addWidget(heading)
+    if isinstance(control, QWidget):
+        box.addWidget(control)
+    else:
+        box.addLayout(control)
+    host.hint = label(hint, 8.5, MUTED)
+    host.hint.setWordWrap(True)
+    host.hint.setVisible(bool(hint))
+    box.addWidget(host.hint)
+    return host
+
+
+def section(title, subtitle=""):
+    """A titled card (with a one-line subtitle); add content to ``card.box``."""
+    card = Card()
+    card.box.setSpacing(12)
+    heading = QVBoxLayout()
+    heading.setSpacing(2)
+    heading.addWidget(label(title, 13, TEXT, True))
+    if subtitle:
+        sub = label(subtitle, 9, MUTED)
+        sub.setWordWrap(True)
+        heading.addWidget(sub)
+    card.box.addLayout(heading)
+    return card
+
+
+def check_item(ok, text, hint=False):
+    """One readiness line: ✓ met, • advice (``hint``), ✕ blocking."""
+    mark, color = ("✓", GREEN) if ok else (("•", AMBER) if hint else ("✕", RED))
+    widget = label(f"{mark}  {text}", 9.5, TEXT if ok else color)
+    widget.setWordWrap(True)
+    return widget
 
 
 def help_button(callback, tip="Help for this page"):

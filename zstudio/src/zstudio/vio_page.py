@@ -16,17 +16,19 @@ import numpy as np
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
+    QAbstractScrollArea,
     QMenu,
     QStackedWidget,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
+    QHBoxLayout,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -39,6 +41,7 @@ from .model import POINT_DTYPE, Frame
 from .vioview import VioView, camera_poses
 from .widgets import (
     CameraGrid,
+    Expander,
     Segmented,
     TransportBar,
     AMBER,
@@ -49,6 +52,8 @@ from .widgets import (
     Card,
     FeatureView,
     button,
+    check_item,
+    field,
     jpl_rotation,
     label,
     pill,
@@ -81,6 +86,28 @@ def _get(record, *names, default=None):
 
 # ov_msckf VioManagerOptions defaults for grid_x / grid_y.
 OPENVINS_GRID = (5, 5)
+NO_CONFIG = "Run VIO generates the configuration from this setup."
+MIN_IMU_HZ = 100.0  # below this OpenVINS' propagation between frames degrades
+
+
+def preset_summary(name):
+    """The first line of a preset's header comment ("Intel RealSense D455, ..."), or ""."""
+    try:
+        from .vioconfig import template_path
+
+        text = (Path(template_path(name)) / "estimator_config.yaml").read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    for line in text.splitlines()[1:12]:
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("#"):
+            return ""
+        summary = line.lstrip("#").strip()
+        if summary:
+            return summary
+    return ""
 
 
 def _frame_period(cam, recent=64):
@@ -208,7 +235,8 @@ class VioPage(QWidget):
         self.status = pill("NO LOG", MUTED)
         self.title = label("Open a log to run OpenVINS on it", 13, bold=True)
         self.subtitle = label(
-            "ROS-free replay through ov_msckf_replay. CPU TrackKLT by default; no libmodal-flow required.",
+            "OpenVINS on this data: check the setup, then run. The trajectory, tracks and plots "
+            "follow the playhead.",
             9,
             MUTED,
         )
@@ -365,53 +393,95 @@ class VioPage(QWidget):
 
     # -- setup panel -------------------------------------------------------------
     def _setup_panel(self):
-        card = Card(margins=14)
-        card.box.addWidget(label("Setup", 12, bold=True))
-        form = QFormLayout()
-        form.setSpacing(10)
-        self.cameras = QListWidget()
-        self.cameras.setMinimumHeight(110)
-        self.cameras.itemChanged.connect(lambda *_: self._setup_changed())
-        form.addRow("Cameras", self.cameras)
-        self.imu_box = QComboBox()
-        form.addRow("IMU", self.imu_box)
-        self.template = QComboBox()
-        form.addRow("Template", self.template)
-        self.template_cameras = QCheckBox("Template calibration")
-        self.template_cameras.setToolTip(
-            "For logs recorded by the device the preset describes (e.g. a EuRoC bag with euroc_mav) or logs without "
-            "CameraInfo: keep the template's intrinsics, T_imu_cam and IMU intrinsics; only topics are rewritten."
+        """What to run on: readiness first, the essential choices, the rest under Advanced."""
+        card = Card(margins=16)
+        card.box.setSpacing(14)
+        card.box.addWidget(label("Setup", 13, bold=True))
+        self.readiness = QVBoxLayout()
+        self.readiness.setSpacing(4)
+        card.box.addLayout(self.readiness)
+        self.live_tip = label(
+            "Live: start with the camera still for about 2 s, then move it. Putting it down "
+            "again holds the estimate.",
+            8.5,
+            MUTED,
         )
-        self.template_cameras.toggled.connect(lambda *_: self._refresh_camera_items())
-        form.addRow("", self.template_cameras)
+        self.live_tip.setWordWrap(True)
+        self.live_tip.hide()
+        card.box.addWidget(self.live_tip)
+        self.cameras = QListWidget()
+        self.cameras.setWordWrap(False)  # one row per camera; long names elide, full name in the tooltip
+        self.cameras.setTextElideMode(Qt.ElideMiddle)
+        self.cameras.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # elide, never scroll sideways
+        self.cameras.setUniformItemSizes(True)
+        self.cameras.setSizeAdjustPolicy(QAbstractScrollArea.AdjustToContents)
+        # Fixed: an expanding list would make its whole field soak up the panel's spare height.
+        self.cameras.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.cameras.itemChanged.connect(lambda *_: self._setup_changed())
+        card.box.addWidget(field("Cameras", self.cameras))
+        self.imu_box = QComboBox()
+        self.imu_box.currentIndexChanged.connect(lambda *_: self._setup_changed())
+        card.box.addWidget(field("IMU", self.imu_box))
+        self.template = QComboBox()
+        self.template.currentIndexChanged.connect(lambda *_: self._template_changed())
+        self.template_field = field("Estimator preset", self.template, " ")
+        card.box.addWidget(self.template_field)
         self.tracker = QComboBox()
         self.tracker.setToolTip(
             "CPU TrackKLT is the default. OpenCL TrackOCL appears when an ov_msckf_replay built with the libmodal-flow host harness is found."
         )
         self.tracker.currentIndexChanged.connect(lambda *_: self._tracker_changed())
-        form.addRow("Tracker", self.tracker)
+        card.box.addWidget(field("Feature tracker", self.tracker))
         self.start_time = QDoubleSpinBox()
         self.end_time = QDoubleSpinBox()
         for spin in (self.start_time, self.end_time):
             spin.setDecimals(2)
             spin.setSuffix(" s")
             spin.setRange(0, 1e7)
-        form.addRow("Start", self.start_time)
-        form.addRow("End", self.end_time)
+        span = QHBoxLayout()
+        span.setSpacing(8)
+        span.addWidget(self.start_time, 1)
+        span.addWidget(label("to", 9, MUTED))
+        span.addWidget(self.end_time, 1)
+        self.time_field = field("Time range", span, "The estimator starts at the first time.")
+        card.box.addWidget(self.time_field)
+
+        advanced = Expander("Advanced")
+        self.template_cameras = QCheckBox("Use the preset's camera calibration")
+        self.template_cameras.setToolTip(
+            "For logs recorded by the device the preset describes (e.g. a EuRoC bag with euroc_mav) or logs without "
+            "CameraInfo: keep the template's intrinsics, T_imu_cam and IMU intrinsics; only topics are rewritten."
+        )
+        self.template_cameras.toggled.connect(lambda *_: (self._refresh_camera_items(), self._setup_changed()))
+        advanced.body.addWidget(
+            field(
+                "",
+                self.template_cameras,
+                "For logs of the very device the preset describes, or logs without CameraInfo: "
+                "keeps the preset's intrinsics and camera-IMU transform.",
+            )
+        )
         self.speed = QComboBox()
         for text, value in SPEEDS:
             self.speed.addItem(text, value)
-        form.addRow("Playback", self.speed)
-        card.box.addLayout(form)
-        self.generate_button = button("Generate config", self.generate, "tune", True)
-        self.open_config_button = button("Open config…", self.open_config, "folder")
-        card.box.addWidget(self.generate_button)
-        self.open_config_button.hide()  # also in More
-        self.config_label = label("No configuration yet", 8, MUTED)
+        self.speed_field = field(
+            "Feed speed", self.speed, "How fast the log reaches the estimator; real time replays it as recorded."
+        )
+        advanced.body.addWidget(self.speed_field)
+        self.generate_button = button("Preview configuration", self.generate, "tune")
+        self.open_config_button = button("Open configuration…", self.open_config, "folder")
+        advanced.body.addLayout(row(self.generate_button, self.open_config_button, None))
+        self.config_label = label(NO_CONFIG, 8.5, MUTED)
         self.config_label.setWordWrap(True)
         self.config_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        card.box.addWidget(self.config_label)
-        self.notes = label("", 8, AMBER)
+        advanced.body.addWidget(self.config_label)
+        # What the generator did (template, rates, kept values): details, not warnings.
+        self.config_notes = label("", 8.5, MUTED)
+        self.config_notes.setWordWrap(True)
+        self.config_notes.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        advanced.body.addWidget(self.config_notes)
+        card.box.addWidget(advanced)
+        self.notes = label("", 9, AMBER)
         self.notes.setWordWrap(True)
         card.box.addWidget(self.notes)
         card.box.addStretch()
@@ -434,6 +504,7 @@ class VioPage(QWidget):
         self.tracker.blockSignals(True)
         self.tracker.clear()
         binaries = self._binaries()
+        self._replay_found = bool(binaries)
         klt = next(
             (
                 p
@@ -473,10 +544,12 @@ class VioPage(QWidget):
         if self.run is not None and log is not self.log:
             self.stop()
         self.log = log
+        self._populating = True  # one readiness refresh at the end, not one per widget
         self._update_live_button()
         self.results = VioResults()
         self.run_grid = OPENVINS_GRID
         self.config_path = None
+        self.config_edited = False
         self.run_dir = None
         self.cameras.blockSignals(True)
         self.cameras.clear()
@@ -486,7 +559,8 @@ class VioPage(QWidget):
         self.view.status = ""
         self.plot.clear("Run VIO to plot the estimate")
         self.camera_view.set_frame(None, None)
-        self.config_label.setText("No configuration yet")
+        self.config_label.setText(NO_CONFIG)
+        self.config_notes.setText("")
         self.notes.setText("")
         enabled = log is not None and bool(log.imus) and bool(log.cameras)
         for widget in (self.run_button, self.generate_button, self.open_config_button):
@@ -497,11 +571,16 @@ class VioPage(QWidget):
             self.title.setText("Open a log to run OpenVINS on it")
             self.cameras.blockSignals(False)
             self._set_editor(None)
+            self._populating = False
+            self._refresh_readiness()
             return
         self.title.setText(f"{log.name} · {log.format_label}")
         live = self.is_live
         for widget in (self.start_time, self.end_time, self.speed):
             widget.setEnabled(not live)
+        self.time_field.setVisible(not live)  # a live run starts now and runs until stopped
+        self.speed_field.setVisible(not live)
+        self.live_tip.setVisible(live)
         self.run_button.setText("Run VIO live" if live else "Run VIO")
         self.status.setText(
             ("LIVE · READY" if live else "READY") if enabled else "NEEDS IMU + CAMERA"
@@ -532,6 +611,7 @@ class VioPage(QWidget):
             [c.camera or c.name for c in log.cameras], ("", "vio")
         )
         self._refresh_camera_items()
+        self._fit_camera_list()
         for imu in log.imus:
             self.imu_box.addItem(
                 f"{imu.name} · {1.0 / np.median(np.diff(imu.times)):.0f} Hz"
@@ -557,6 +637,60 @@ class VioPage(QWidget):
         self.range.set_bounds(log.start, max(log.end, log.start + 1e-3))
         self._set_editor(None)
         self._refresh_stats()
+        self._populating = False
+        self._template_changed()
+
+    def _fit_camera_list(self):
+        """As tall as its rows (up to a few), not a fixed block of empty list."""
+        rows = self.cameras.count()
+        height = sum(max(self.cameras.sizeHintForRow(i), 22) for i in range(rows))
+        self.cameras.setFixedHeight(min(150, max(height, 24) + 2 * self.cameras.frameWidth() + 8))
+
+    def _template_changed(self):
+        name = self.template.currentText()
+        summary = preset_summary(name) if name else ""
+        self.template_field.hint.setText(
+            summary or ("OpenVINS settings from config/" + name if name else "No preset found.")
+        )
+        self.template_field.hint.setVisible(True)
+        self._setup_changed()
+
+    def _refresh_readiness(self):
+        """What the run needs, met (✓), advisable (•) or missing (✕); Run waits for the ✕."""
+        while self.readiness.count():
+            item = self.readiness.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()  # gone now, not when the deferred delete runs
+                item.widget().deleteLater()
+        if self.log is None or getattr(self, "_populating", False):
+            return
+        items = []
+        cameras = self.chosen_cameras()
+        if cameras:
+            items.append((True, f"{len(cameras)} camera{'s' if len(cameras) > 1 else ''} selected", False))
+        elif self.template_cameras.isChecked() or any(c.intrinsics for c in self.log.cameras):
+            items.append((False, "Check a camera to track", False))
+        else:
+            items.append((False, "No camera has intrinsics: use the preset's calibration (Advanced)", False))
+        imu = self.chosen_imu()
+        if imu is None:
+            items.append((False, "This data has no IMU", False))
+        else:
+            times = np.asarray(imu.times[-2000:], float)
+            rate = 1.0 / float(np.median(np.diff(times))) if len(times) > 1 else 0.0
+            fast = rate >= MIN_IMU_HZ
+            items.append(
+                (fast, f"IMU {rate:.0f} Hz" + ("" if fast else f" (OpenVINS wants {MIN_IMU_HZ:.0f} Hz or more)"), not fast)
+            )
+        preset = self.template.currentText()
+        items.append((bool(preset), f"Preset {preset}" if preset else "No estimator preset found", False))
+        if not getattr(self, "_replay_found", True):
+            items.append((False, "ov_msckf_replay not found: build ov_msckf", False))
+        for ok, text, hint in items:
+            self.readiness.addWidget(check_item(ok, text, hint))
+        blocked = any(not ok and not hint for ok, _text, hint in items)
+        if self.run is None:
+            self.run_button.setEnabled(not blocked)
 
     def offer_live(self, log):
         """A live source is ready (None: gone). Switch to it unless a run is active."""
@@ -628,7 +762,7 @@ class VioPage(QWidget):
             if not usable:
                 item.setCheckState(Qt.Unchecked)
             item.setToolTip(
-                ""
+                item.text()
                 if usable
                 else cam.intrinsics_problem
                 or f"missing intrinsics: {cam.intrinsics_expected or 'no CameraInfo'}; use the template's calibration or Open config…"
@@ -652,10 +786,23 @@ class VioPage(QWidget):
         )
 
     def _setup_changed(self):
-        if self.config_path is not None:
-            self.notes.setText(
-                "Camera selection changed: generate the configuration again before running."
-            )
+        if getattr(self, "_populating", False):
+            return
+        if self.config_path is not None and self.run is None:
+            if getattr(self, "config_edited", False):
+                self.notes.setText(
+                    "The setup changed after you edited the configuration: preview it again "
+                    "(Advanced) to start from the new setup, or run with your edits."
+                )
+            else:  # nothing hand-made to keep: the next run regenerates from the new setup
+                self.config_path = None
+                self.config_label.setText(NO_CONFIG)
+                self.config_notes.setText("")
+                self._set_editor(None)
+        self._refresh_readiness()
+
+    def _config_touched(self):
+        self.config_edited = True
 
     # -- configuration -------------------------------------------------------------
     def _set_editor(self, path, reference=None):
@@ -674,6 +821,7 @@ class VioPage(QWidget):
             self.editor.load_estimator_config(
                 str(path), reference=str(reference) if reference else None
             )
+            self.editor.changed.connect(self._config_touched)
             self.editor_layout.addWidget(self.editor)
         except Exception as error:
             self.editor = None
@@ -715,9 +863,12 @@ class VioPage(QWidget):
             return
         self.config_path = Path(path)
         self.config_label.setText(str(self.config_path))
-        self.notes.setText("\n".join(f"• {n}" for n in notes))
+        self.config_notes.setText("\n".join(f"• {n}" for n in notes))
+        self.notes.setText("")
+        self._rig_warnings()  # warnings about the data stay in view; generator notes go to Advanced
         self._set_editor(self.config_path, self._template_reference())
         self._tracker_changed()
+        self.config_edited = False  # generated (and use_gpu written), not hand-edited yet
         self.tabs.setCurrentIndex(1)
         self.notify.emit(
             f"Generated OpenVINS configuration for {len(cameras)} camera{'s' if len(cameras) > 1 else ''} in {self.run_dir}",
@@ -747,14 +898,21 @@ class VioPage(QWidget):
                 "Using an existing configuration: its cameras must match the selected channels in order."
             )
             self._set_editor(self.config_path)
+            self.config_edited = True  # chosen by hand: never replaced by a regenerated one
 
     def _tracker_changed(self):
         """Write use_gpu explicitly: some templates (voxl_sim) default it to true."""
         kind = (self.tracker.currentData() or ("klt", None))[0]
         if self.editor is None or self.editor.param_set is None:
             return
+        edited = getattr(self, "config_edited", False)  # an automatic edit, not the user's
+        try:
+            self._write_use_gpu(kind == "ocl")
+        finally:
+            self.config_edited = edited
+
+    def _write_use_gpu(self, wanted):
         pset = self.editor.param_set
-        wanted = kind == "ocl"
         try:
             if pset.get("use_gpu") is not None:
                 if pset.value("use_gpu") != wanted:

@@ -1637,7 +1637,7 @@ class StudioWindow(QMainWindow):
             if self._disconnect_source():
                 self._set_session(self.session)
             return
-        dialog = SourceDialog(self.source_settings, self)
+        dialog = SourceDialog(self.source_settings, self, device=getattr(self.live_log, "device", None))
         if dialog.exec_() != QDialog.Accepted:
             return
         settings = dialog.settings()

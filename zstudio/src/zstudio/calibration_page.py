@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGridLayout,
+    QHBoxLayout,
     QLineEdit,
     QPlainTextEdit,
     QScrollArea,
@@ -31,28 +32,41 @@ from PyQt5.QtWidgets import (
 
 from .engine import find_executable
 from .widgets import (
-    AMBER,
     GREEN,
     MUTED,
     RED,
     TEXT,
     Card,
-    Segmented,
+    Expander,
+    OptionCards,
     StageView,
     button,
+    check_item,
+    field,
     font,
     label,
     plain_button,
     row,
+    section,
 )
 
+# (title, value, what it does): zcalib's session profiles (ov_zcalib/src/core/SessionProfiles.h).
 PROFILES = (
-    ("Inherit", "record"),
-    ("Library", "library"),
-    ("VOXL bench", "voxl"),
-    ("VOXL flight", "flight"),
+    ("Library", "library", "General defaults for any rig, e.g. a handheld D455."),
+    ("VOXL bench", "voxl", "VOXL bench sessions: short windows, stricter acceptance tests."),
+    ("VOXL flight", "flight", "In-flight logs: small windows, a 20 s solve, intrinsics kept."),
+    ("Inherit", "record", "Session files: the profile the session was recorded with."),
 )
-INTRINSICS = (("Fixed", 0), ("Refine", 1), ("Full", 2))
+INTRINSICS = (
+    ("Keep", 0, "Trust the camera's intrinsics; solve the camera-IMU transform and time offset."),
+    ("Refine", 1, "Also correct focal length and center within their priors. Needs good image coverage."),
+    ("Full", 2, "Estimate all intrinsics from scratch. Needs long, varied motion."),
+)
+SOURCES = (
+    ("This log", "log", "Track the checked cameras of the open log, then calibrate."),
+    ("Session file", "session", "Solve a recorded zcalib session (.bin) again."),
+    ("Live D455", "live", "Calibrate while you move the camera; zstudio says which motion it needs."),
+)
 
 
 # What to do with the camera while a live session is in each runner state.
@@ -67,11 +81,7 @@ LIVE_GUIDANCE = {
 }
 
 
-def _check(ok, text, hint=False):
-    mark, color = ("✓", GREEN) if ok else (("•", AMBER) if hint else ("✕", RED))
-    widget = label(f"{mark}  {text}", 9.5, TEXT if ok else color)
-    widget.setWordWrap(True)
-    return widget
+_check = check_item  # readiness lines: ✓ met, • advice, ✕ blocking
 
 
 class CalibrationPage(QWidget):
@@ -100,16 +110,8 @@ class CalibrationPage(QWidget):
         form.setSpacing(14)
 
         # 1 · Data -----------------------------------------------------------
-        data = Card()
-        data.box.addLayout(
-            row(
-                label("Data", 13, bold=True),
-                None,
-            )
-        )
-        self.source = Segmented(
-            (("Open log", "log"), ("Session file", "session"), ("Live D455", "live"))
-        )
+        data = section("Data", "What the calibration is computed from.")
+        self.source = OptionCards(SOURCES)
         self.source.set_enabled_value("live", False)
         self.source.changed.connect(lambda *_: self._refresh())
         data.box.addWidget(self.source)
@@ -163,34 +165,33 @@ class CalibrationPage(QWidget):
         data.box.addWidget(self.live_box)
         form.addWidget(data)
 
-        # 2 · Solve ------------------------------------------------------------
-        solve = Card()
-        solve.box.addWidget(label("Solve", 13, bold=True))
-        grid = QFormLayout()
-        grid.setSpacing(10)
-        self.profile = Segmented(PROFILES)
-        grid.addRow("Profile", self.profile)
-        self.intrinsics = Segmented(INTRINSICS)
-        self.intrinsics.set_value(1)
-        self.intrinsics.setToolTip(
-            "Fixed: keep the camera calibration · Refine: with its priors · Full: estimate from scratch"
+        # 2 · What to estimate ------------------------------------------------
+        solve = section(
+            "What to estimate",
+            "The camera-IMU transform and time offset always; camera intrinsics as chosen.",
         )
-        grid.addRow("Intrinsics", self.intrinsics)
+        self.intrinsics = OptionCards(INTRINSICS)
+        self.intrinsics.set_value(1)
+        solve.box.addWidget(field("Camera intrinsics", self.intrinsics))
+        self.profile = OptionCards(PROFILES, columns=2)
+        self.profile.set_value("record")
+        self.profile_field = field("Solver profile", self.profile)
+        solve.box.addWidget(self.profile_field)
         self.budget = QDoubleSpinBox()
         self.budget.setRange(0, 7200)
         self.budget.setDecimals(0)
         self.budget.setSuffix(" s")
         self.budget.setValue(60.0)
         self.budget.setSpecialValueText("Unlimited")
-        self.budget.setToolTip(
-            "Time allowed for refinement; held-out verification is timed separately"
+        self.budget.setMaximumWidth(160)
+        solve.box.addWidget(
+            field(
+                "Time budget",
+                self.budget,
+                "How long refinement may take; held-out verification is timed separately.",
+            )
         )
-        grid.addRow("Solve budget", self.budget)
-        solve.box.addLayout(grid)
-        self.advanced_toggle = plain_button(
-            "Show advanced options", self._toggle_advanced
-        )
-        solve.box.addWidget(self.advanced_toggle, 0, Qt.AlignLeft)
+        self.advanced_section = Expander("Advanced")
         self.advanced = QWidget()
         adv = QFormLayout(self.advanced)
         adv.setContentsMargins(0, 0, 0, 0)
@@ -218,13 +219,12 @@ class CalibrationPage(QWidget):
         )
         self.binary.setPlaceholderText("ov_zcalibrate")
         adv.addRow("Engine", row(self.binary, button("Choose…", self._choose_binary)))
-        self.advanced.hide()
-        solve.box.addWidget(self.advanced)
+        self.advanced_section.body.addWidget(self.advanced)
+        solve.box.addWidget(self.advanced_section)
         form.addWidget(solve)
 
         # 3 · Output -----------------------------------------------------------
-        output = Card()
-        output.box.addWidget(label("Output", 13, bold=True))
+        output = section("Output", "Where the calibration YAML and its report are written.")
         self.output_dir = QLineEdit(
             preferences.value("output_dir", str(Path.home() / "ov_zcalib_sessions"))
         )
@@ -257,9 +257,14 @@ class CalibrationPage(QWidget):
         self.cancel_button.hide()
         self.finish_button = button("Finish & solve", self._finish, "play", True)
         self.finish_button.hide()
-        side.box.addLayout(
-            row(self.run_button, self.finish_button, self.cancel_button, None)
-        )
+        for action in (self.run_button, self.finish_button):
+            action.setMinimumHeight(34)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(self.run_button, 1)
+        actions.addWidget(self.finish_button, 1)
+        actions.addWidget(self.cancel_button)
+        side.box.addLayout(actions)
         side.box.addSpacing(6)
         self.guidance = label("", 12, TEXT, bold=True)
         self.guidance.setWordWrap(True)
@@ -291,13 +296,6 @@ class CalibrationPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         host.setLayout(layout)
         return host
-
-    def _toggle_advanced(self):
-        visible = not self.advanced.isVisible()
-        self.advanced.setVisible(visible)
-        self.advanced_toggle.setText(
-            "Hide advanced options" if visible else "Show advanced options"
-        )
 
     # -- data ---------------------------------------------------------------------
     def set_log(self, log, inspection=None):
@@ -392,7 +390,8 @@ class CalibrationPage(QWidget):
         self.session_box.setVisible(source == "session")
         self.live_box.setVisible(source == "live")
         self.profile.set_enabled_value("record", source == "session")
-        if source == "log" and self.profile.value() == "record":
+        self.profile_field.setVisible(source != "live")  # live sessions use the library profile
+        if source in ("log", "live") and self.profile.value() == "record":
             self.profile.set_value(
                 "voxl"
                 if self.log is not None and self.log.kind == "voxl"
@@ -408,6 +407,7 @@ class CalibrationPage(QWidget):
         while self.checks.count():
             item = self.checks.takeAt(0)
             if item.widget():
+                item.widget().hide()  # gone now, not when the deferred delete runs
                 item.widget().deleteLater()
         ready = True
         if source == "log":
@@ -479,15 +479,14 @@ class CalibrationPage(QWidget):
                     _check(fast, f"IMU {rate:.0f} Hz" + ("" if fast else " (needs at least 200 Hz)"))
                 )
                 exposure = live.device.get("exposure_ms")
-                self.checks.addWidget(
-                    _check(
-                        exposure is not None,
-                        f"Manual exposure {exposure:g} ms, exposure-centered stamps"
-                        if exposure is not None
-                        else "Auto-exposure: expect blur and a larger time offset",
-                        hint=exposure is None,
-                    )
-                )
+                if exposure is None:
+                    text = "Camera auto-exposure: expect blur and a larger time offset"
+                elif live.device.get("exposure_control") == "auto-gain":
+                    longest = live.device.get("max_exposure_ms", exposure)
+                    text = f"Exposure {exposure:g}–{longest:g} ms with gain control, exposure-centered stamps"
+                else:
+                    text = f"Fixed exposure {exposure:g} ms, exposure-centered stamps"
+                self.checks.addWidget(_check(exposure is not None, text, hint=exposure is None))
         else:
             path = self.session_edit.text().strip()
             ok = bool(path) and Path(path).expanduser().is_file()

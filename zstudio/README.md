@@ -207,10 +207,11 @@ python3 zstudio/scripts/install_requirements.py   # once: missing Python deps ->
 
 ### D455 without ROS (macOS, Linux)
 
-`zstudio_d455_bridge` streams a RealSense D455 to the **D455 (direct)**
-transport with no ROS installation. It is built with the standalone install
-when CMake finds librealsense2 (`brew install librealsense`, or the
-`librealsense2-dev` package; `-DZSTUDIO_BUILD_D455_BRIDGE=OFF` skips it). On
+`zstudio_d455_bridge` streams a RealSense D455 to zstudio (the **RealSense
+D455** source, transport `D455 (direct)`) with no ROS installation. It is
+built with the standalone install when CMake finds librealsense2
+(`brew install librealsense`, or the `librealsense2-dev` package;
+`-DZSTUDIO_BUILD_D455_BRIDGE=OFF` skips it). On
 macOS the system UVC driver owns the camera's video interfaces, so only the
 bridge runs as root; zstudio connects as the user over loopback (port 47455):
 
@@ -218,6 +219,13 @@ bridge runs as root; zstudio connects as the user over loopback (port 47455):
 sudo zstudio_d455_bridge          # RGB 640x480 @ 30 + IMU 400 Hz (--help, --list)
 zstudio --connect ~/.local/share/zstudio/config/d455_direct.json
 ```
+
+The bridge is started once and keeps running. *Connect sensors → RealSense
+D455* chooses the cameras (RGB, the IR pair), the IMU rates and sampling, and
+the brightness mode; zstudio sends them to the bridge each time it connects
+(a `CONFIG` record), the bridge restarts streaming with them and answers with
+what it applied. Settings it cannot apply are reported and the previous ones
+kept. The bridge's command-line options set the values it starts with.
 
 * **IMU.** Gyroscope 200 or 400 Hz (at least 200), accelerometer 100 or 200 Hz,
   combined one of two ways, as realsense-ros's `unite_imu_method`:
