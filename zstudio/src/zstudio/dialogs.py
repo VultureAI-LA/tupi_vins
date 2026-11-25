@@ -639,7 +639,7 @@ class PresetDialog(QDialog):
     calibration's camera and IMU values, saved where the VIO page finds it."""
 
     def __init__(self, report, report_path, context=None, current=None, parent=None):
-        from .presets import default_name, name_problem, provenance
+        from .presets import default_name, matching_base, name_problem, provenance
         from .vioconfig import list_templates, user_presets_dir
 
         super().__init__(parent)
@@ -664,7 +664,8 @@ class PresetDialog(QDialog):
         self.base = QComboBox()
         names = list_templates()
         self.base.addItems(names)
-        preferred = self.context.get("base") or current
+        # This source's own preset, else the one describing this camera, else the VIO page's.
+        preferred = self.context.get("base") or matching_base(report) or current
         if preferred in names:
             self.base.setCurrentText(preferred)
         self.base.currentTextChanged.connect(self._base_changed)

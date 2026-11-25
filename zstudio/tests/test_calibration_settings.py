@@ -442,6 +442,22 @@ class Presets(unittest.TestCase):
         page.template.setCurrentText("d455")
         self.assertFalse(page.template_cameras.isChecked(), "switching away restores the choice")
 
+    def test_a_calibration_builds_on_the_preset_of_its_camera(self):
+        from zstudio import presets
+        from zstudio.dialogs import PresetDialog
+
+        qt_app()
+        report = calibration_report()  # the D455's factory intrinsics, 640x480
+        self.assertEqual(presets.matching_base(report), "d455")
+        other = calibration_report()
+        other["values"]["committed"]["cams"][0]["cam_k"] = [1200.0, 1200.0, 640.0, 360.0]
+        self.assertIsNone(presets.matching_base(other))
+        presets.preset_from_calibration(report, "d455_mine", "d455")
+        self.assertEqual(presets.matching_base(report), "d455", "a calibrated preset is not a default base")
+        dialog = PresetDialog(report, "r.json", {}, current="voxl_sim")
+        self.addCleanup(dispose, dialog)
+        self.assertEqual(dialog.base.currentText(), "d455", "not the VIO page's unrelated preset")
+
     def test_the_dialog_creates_a_preset_under_a_new_name(self):
         from zstudio.dialogs import PresetDialog
 

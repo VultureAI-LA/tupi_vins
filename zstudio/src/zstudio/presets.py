@@ -76,6 +76,37 @@ def provenance(report):
     return estimated, starting
 
 
+def matching_base(report, tolerance=0.05):
+    """The preset that describes this calibration's camera: same resolution, intrinsics within
+    ``tolerance`` (relative), closest first. A D455 calibration builds on d455 even when the VIO
+    page shows another preset. Presets made from calibrations are skipped; None if none fits."""
+    cams = report.get("values", {}).get("committed", {}).get("cams") or []
+    if not cams:
+        return None
+    k = np.asarray(cams[0].get("cam_k", []), dtype=float)
+    size = [int(cams[0].get("img_w", 0)), int(cams[0].get("img_h", 0))]
+    if k.shape != (4,):
+        return None
+    best, best_error = None, tolerance
+    for name in list_templates():
+        if calibration_info(name):
+            continue
+        try:
+            folder = template_path(name)
+            chain_name = ParamFile.load(folder / ESTIMATOR).value("relative_config_imucam") or "kalibr_imucam_chain.yaml"
+            chain = ParamFile.load(folder / chain_name)
+            other = np.asarray(chain.value("cam0.intrinsics"), dtype=float)
+            resolution = [int(v) for v in chain.value("cam0.resolution")]
+        except Exception:
+            continue
+        if resolution != size or other.shape != (4,):
+            continue
+        error = float(np.max(np.abs(other - k) / np.maximum(np.abs(k), 1e-9)))
+        if error < best_error:
+            best, best_error = name, error
+    return best
+
+
 def default_name(base):
     return f"{Path(str(base)).name}_cal_{datetime.now().strftime('%Y%m%d_%H%M')}"
 
