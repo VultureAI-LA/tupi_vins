@@ -205,6 +205,67 @@ python3 zstudio/scripts/install_requirements.py   # once: missing Python deps ->
 ./zstudio/scripts/ov_log_inspector /path/log0005 --html
 ```
 
+### D455 without ROS (macOS, Linux)
+
+`zstudio_d455_bridge` streams a RealSense D455 to the **D455 (direct)**
+transport with no ROS installation. It is built with the standalone install
+when CMake finds librealsense2 (`brew install librealsense`, or the
+`librealsense2-dev` package; `-DZSTUDIO_BUILD_D455_BRIDGE=OFF` skips it). On
+macOS the system UVC driver owns the camera's video interfaces, so only the
+bridge runs as root; zstudio connects as the user over loopback (port 47455):
+
+```bash
+sudo zstudio_d455_bridge          # RGB 640x480 @ 30 + IMU 400 Hz (--help, --list)
+zstudio --connect ~/.local/share/zstudio/config/d455_direct.json
+```
+
+* **IMU.** The gyro sets the rate (`--gyro-fps 400`, at least 200 Hz); the
+  accelerometer (`--accel-fps 200`) is linearly interpolated to each gyro
+  stamp, like the ROS combined profile. A missing or slower IMU is an error.
+* **Exposure.** Manual 10 ms on RGB and IR with auto-exposure priority off, as
+  the ROS D455 profile (`d455_launch.py`) sets it: little motion blur and a
+  constant camera–IMU offset. The frame timestamp marks the end of exposure,
+  so stamps are moved to the exposure center (`stamp - exposure/2`, the
+  relation the ROS bridge measured from metadata). `--exposure-ms` changes it;
+  `--auto-exposure` keeps uncentered frame timestamps.
+* **RGB** is rectified once in the bridge with its full plumb_bob model,
+  exactly as `ov_zcalib_realsense_bridge` does
+  (`initUndistortRectifyMap(K, D, I, K)`; checked against OpenCV in
+  `tests/test_d455_direct.py`), so both paths hand zcalib and OpenVINS the
+  same virtual pinhole camera. `--ir` adds the D4-rectified IR pair.
+* **Live VIO.** Once the bridge has delivered intrinsics, factory IMU
+  extrinsics and 3 s of IMU, the VIO page offers *Run VIO live*: the stream is
+  fed to `ov_msckf_replay` as it arrives, with the `d455` preset (the fork's
+  production estimator set, handheld ZUPT, D455 noise) as the default
+  template. ZUPT may engage whenever the camera is put down (a 1 px disparity
+  gate; on a recording ending in 19 s of rest it held the estimate to 6 mm). A
+  live run that still diverges (over 10 m/s, or 10 m position sigma) is
+  restarted automatically.
+* **Live calibration.** The Calibrate page's *Live D455* source runs
+  `ov_zcalibrate --stream`: the engine tracks the RGB camera with TrackKLT
+  (recording a replayable `d455_live_*.bin` session as it goes, identical to
+  what `ov_zcalib_track` writes) and feeds the session runner live, while the
+  page shows what to do — hold still, rotate about every axis, keep moving —
+  and zcalib's own excitation prompts. It finishes by itself when the
+  information target is met (or press *Finish & solve*), then solves, verifies
+  and commits as usual. The factory extrinsics seed the solve; the time offset
+  starts blind. `--replay` of the recorded session reproduces the live result.
+* **Recording.** *Record session* writes a standard ROS 2 bag in the
+  realsense-ros layout (`/camera/camera/color/image_rect`, `camera_info`,
+  `/camera/camera/imu`, `/tf_static` with the factory IMU→camera extrinsics)
+  plus a `<bag>.capture.json` provenance sidecar, then opens it: Inspect,
+  Calibrate and VIO replay work on it unchanged, here or on any ROS machine.
+* **Timing.** Stamps are librealsense global time (host clock); with manual
+  exposure they are exposure centers. OpenVINS (`calib_cam_timeoffset`, on in
+  `d455`) and zcalib still estimate the residual camera–IMU offset.
+* **Capturing.** Start *still* for 2–3 s, then move. Both consumers need that
+  order: OpenVINS initializes on the first motion after rest, and zcalib
+  takes its gyro-bias baseline from the still start before its bootstrap needs
+  rotation about every axis. Keep motion brisk but smooth (well under
+  ~2 rad/s): fast rotation blurs frames until the tracker loses every feature,
+  and VIO's velocity error from such a gap survives a later stop (ZUPT holds
+  position, not velocity). Calibrations need a minute or more of motion.
+
 ### Dependencies
 
 Python requirements are listed in [`requirements.txt`](requirements.txt): numpy

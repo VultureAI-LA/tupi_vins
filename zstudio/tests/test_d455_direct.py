@@ -1,0 +1,691 @@
+"""D455 (direct): bridge protocol, live log, bag recording, calibration and live VIO.
+
+A fake ``zstudio_d455_bridge`` speaks the wire format over loopback, so these
+tests need no camera and no root. Tests that need built binaries
+(ov_zcalib_track, ov_msckf_replay, the rectifier tool) skip when absent.
+"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+import numpy as np
+
+from zstudio import d455_direct as d455
+
+HERE = Path(__file__).resolve().parent
+EXTRINSIC_R = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]).T
+EXTRINSIC_T = np.array([-0.0302, 0.0074, 0.016])
+K = (386.5, 385.9, 321.7, 243.2)
+
+
+def message(kind, stream, flags, stamp, payload):
+    return d455.HEADER.pack(d455.MAGIC, kind, stream, flags, len(payload), 0, stamp) + payload
+
+
+def texture(width, height, shift):
+    rng = np.random.default_rng(7)
+    base = rng.integers(0, 256, (height // 8 + 2, width // 8 + 2)).astype(np.uint8)
+    big = np.kron(base, np.ones((8, 8), np.uint8))
+    s = int(shift)
+    gray = big[:height, s % 8 : s % 8 + width]
+    return np.dstack([gray, gray, gray])
+
+
+def stream_records(seconds=4.0, width=320, height=240, imu_hz=400, fps=30, t0=1.7e9):
+    """Wire messages for a synthetic RGB + IMU session, in arrival order."""
+    hello = {
+        "name": "Intel RealSense D455",
+        "serial": "000",
+        "firmware": "5.16.0.1",
+        "imu": True,
+        "imu_hz": imu_hz,
+        "gyro_hz": imu_hz,
+        "accel_hz": 200,
+        "rgb_rectified": True,
+    }
+    out = [message(d455.HELLO, 0, 0, 0.0, json.dumps(hello).encode())]
+    scale = width / 640
+    k = (K[0] * scale, K[1] * scale, K[2] * scale, K[3] * scale)
+    out.append(
+        message(
+            d455.INFO,
+            2,
+            d455.FLAG_RECTIFIED,
+            0.0,
+            struct.pack("<4I", width, height, 0, 0) + struct.pack("<9d", *k, 0, 0, 0, 0, 0),
+        )
+    )
+    out.append(
+        message(
+            d455.EXTRINSICS,
+            2,
+            0,
+            0.0,
+            struct.pack("<12d", *EXTRINSIC_R.ravel(), *EXTRINSIC_T),
+        )
+    )
+    events = [(t0 + i / imu_hz, "imu") for i in range(int(seconds * imu_hz))]
+    events += [(t0 + 0.004 + i / fps, "frame") for i in range(int(seconds * fps))]
+    for t, kind in sorted(events):
+        if kind == "imu":
+            out.append(
+                message(d455.IMU, 0, 0, t, struct.pack("<6d", 0.01, -0.02, 0.005, 0.1, -9.78, 0.2))
+            )
+        else:
+            pixels = texture(width, height, (t - t0) * 20)
+            out.append(
+                message(
+                    d455.IMAGE,
+                    2,
+                    0,
+                    t,
+                    struct.pack("<4I", width, height, 3, 0) + pixels.tobytes(),
+                )
+            )
+    return out
+
+
+class FakeBridge:
+    """Serves wire messages to one client, optionally paced to real time."""
+
+    def __init__(self, records, realtime=False):
+        self.records, self.realtime = records, realtime
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(1)
+        self.port = self.server.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        client, _ = self.server.accept()
+        start = None
+        try:
+            for raw in self.records:
+                if self.realtime:
+                    stamp = d455.HEADER.unpack_from(raw)[6]
+                    if stamp > 0:
+                        start = start or (time.monotonic() - stamp)
+                        delay = start + stamp - time.monotonic()
+                        if delay > 0:
+                            time.sleep(delay)
+                client.sendall(raw)
+        except OSError:
+            pass
+        finally:
+            client.close()
+            self.server.close()
+
+
+_QT_APP = None
+
+
+def qt_app():
+    """One QApplication for the module: a test-local one is freed when the test
+    returns, before addCleanup runs, and would take live windows down with it."""
+    global _QT_APP
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt5.QtWidgets import QApplication
+
+    _QT_APP = QApplication.instance() or QApplication([])
+    return _QT_APP
+
+
+def dispose(widget):
+    """Delete a top-level widget now, on the GUI thread. Left to Python's cyclic
+    GC, it can be destroyed from whichever thread triggers a collection (a
+    worker), and Qt widgets destroyed off the GUI thread crash."""
+    from PyQt5 import sip
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    if not sip.isdeleted(widget):
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QCoreApplication.processEvents()
+
+
+def live_log_from(records):
+    bridge = FakeBridge(records)
+    log = d455.LiveLog([(2, "RGB")], imu=True)
+    connection = d455.BridgeConnection(bridge.port)
+    try:
+        for record in connection.records():
+            log.append(record)
+    finally:
+        connection.close()
+    return log
+
+
+class Protocol(unittest.TestCase):
+    def test_decodes_every_record_type(self):
+        records = stream_records(seconds=0.1)
+        kinds = [type(d455.decode(*d455.HEADER.unpack_from(r)[1:4], d455.HEADER.unpack_from(r)[6], r[d455.HEADER.size :])).__name__ for r in records]
+        self.assertEqual(kinds[:3], ["Hello", "Info", "Extrinsics"])
+        self.assertIn("Imu", kinds)
+        self.assertIn("Image", kinds)
+
+    def test_rejects_malformed_images(self):
+        payload = struct.pack("<4I", 4, 4, 3, 0) + bytes(10)
+        with self.assertRaises(ValueError):
+            d455.decode(d455.IMAGE, 2, 0, 1.0, payload)
+
+    def test_unknown_record_types_are_skipped(self):
+        self.assertIsNone(d455.decode(99, 0, 0, 0.0, b"future"))
+
+
+class Subscriptions(unittest.TestCase):
+    def test_bounded_subscription_drops_oldest_images_never_imu(self):
+        sub = d455.Subscription(max_images=2)
+        for i in range(5):
+            sub.put(d455.Imu(float(i), (0, 0, 0), (0, 0, 9.8)))
+            sub.put(d455.Image(2, float(i), 0, np.zeros((2, 2), np.uint8)))
+        items = []
+        while True:
+            try:
+                items.append(sub.get_nowait())
+            except Exception:
+                break
+        imus = [r.t for r in items if isinstance(r, d455.Imu)]
+        images = [r.stamp for r in items if isinstance(r, d455.Image)]
+        self.assertEqual(imus, [0.0, 1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(images, [3.0, 4.0])
+        self.assertEqual(sub.dropped_images, 3)
+
+    def test_imu_rows_stay_strictly_increasing(self):
+        log = d455.LiveLog([(2, "RGB")], imu=True)
+        for t in (10.0, 10.0025, 10.001, 10.0025, 10.005):
+            log.append(d455.Imu(t, (0, 0, 0), (0, 0, 9.8)))
+        self.assertEqual(len(log.imus[0]), 3)
+        self.assertTrue(np.all(np.diff(log.imus[0].times) > 0))
+
+
+class LiveLogTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.log = live_log_from(stream_records())
+
+    def test_ready_with_calibration_and_three_seconds_of_imu(self):
+        self.assertTrue(self.log.ready)
+        early = d455.LiveLog([(2, "RGB")], imu=True)
+        bridge = FakeBridge(stream_records(seconds=1.0))
+        connection = d455.BridgeConnection(bridge.port)
+        for record in connection.records():
+            early.append(record)
+        connection.close()
+        self.assertFalse(early.ready, "1 s of IMU is too little to configure OpenVINS")
+
+    def test_streams_grow_on_the_log_time_base(self):
+        cam, imu = self.log.cameras[0], self.log.imus[0]
+        self.assertEqual(len(cam), 120)
+        self.assertEqual(len(imu), 1600)
+        self.assertAlmostEqual(imu.times[0], 0.0)
+        self.assertAlmostEqual(self.log.imu_rate, 400.0, delta=1.0)
+        self.assertTrue(np.all(np.diff(cam.times) > 0))
+        self.assertEqual((cam.width, cam.height), (320, 240))
+        self.assertTrue(cam.global_shutter)
+
+    def test_only_recent_frames_are_decoded_in_memory(self):
+        cam = self.log.cameras[0]
+        self.assertEqual(cam.picture(len(cam) - 1).kind, "rgb")
+        with self.assertRaises(Exception):
+            cam.picture(0)
+
+    def test_factory_extrinsics_form_the_rig(self):
+        from zstudio.logsession import camera_extrinsics
+
+        cam, imu = self.log.cameras[0], self.log.imus[0]
+        R_IC, p_CinI = self.log.rig.transform(imu.frame, cam.frame)
+        # p_cam = R p_imu + t  <=>  camera pose in the IMU frame (R^T, -R^T t)
+        np.testing.assert_allclose(R_IC, EXTRINSIC_R.T, atol=1e-12)
+        np.testing.assert_allclose(p_CinI, -EXTRINSIC_R.T @ EXTRINSIC_T, atol=1e-12)
+        self.assertIsNotNone(camera_extrinsics(self.log, imu, cam))
+
+    def test_intrinsics_are_the_rectified_pinhole(self):
+        intr = self.log.cameras[0].intrinsics
+        self.assertTrue(intr["rectified"])
+        self.assertEqual(intr["model"], "plumb_bob")
+        self.assertEqual(intr["d"], [0.0] * 5)
+
+    def test_d455_template_is_preferred(self):
+        from zstudio.vioconfig import list_templates, default_template
+
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        self.assertEqual(default_template(self.log), "d455")
+
+
+class Recording(unittest.TestCase):
+    def setUp(self):
+        try:
+            d455._bag_api()
+        except RuntimeError:
+            self.skipTest("rosbags is not installed")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def record(self, seconds=6.0):
+        records = stream_records(seconds=seconds)
+        log = d455.LiveLog([(2, "RGB")], imu=True)
+        bridge = FakeBridge(records)
+        connection = d455.BridgeConnection(bridge.port)
+        recorder = None
+        for record in connection.records():
+            log.append(record)
+            if recorder is None and log.ready:
+                recorder = d455.BagRecorder(self.tmp / "d455_bag", log)
+        connection.close()
+        return recorder.close()
+
+    def test_bag_round_trips_through_open_log(self):
+        from zstudio.logs import open_log
+        from zstudio.logsession import camera_extrinsics
+
+        summary = self.record()
+        self.assertGreater(summary["duration_s"], 2.5)
+        self.assertAlmostEqual(summary["imu_rate_hz"], 400.0, delta=5.0)
+        sidecar = json.loads(Path(str(self.tmp / "d455_bag") + ".capture.json").read_text())
+        self.assertEqual(sidecar["recorder"], "zstudio D455 (direct)")
+        log = open_log(self.tmp / "d455_bag")
+        try:
+            self.assertEqual(log.kind, "ros2")
+            (cam,) = log.cameras
+            (imu,) = log.imus
+            self.assertEqual(cam.name, "/camera/camera/color/image_rect")
+            self.assertEqual(cam.intrinsics["d"], [0.0] * 5)
+            self.assertEqual(imu.name, "/camera/camera/imu")
+            self.assertAlmostEqual(1 / np.median(np.diff(imu.times)), 400.0, delta=1.0)
+            R_IC, p_CinI = log.rig.transform(imu.frame, cam.frame)
+            np.testing.assert_allclose(R_IC, EXTRINSIC_R.T, atol=1e-9)
+            np.testing.assert_allclose(p_CinI, -EXTRINSIC_R.T @ EXTRINSIC_T, atol=1e-9)
+            self.assertIsNotNone(camera_extrinsics(log, imu, cam))
+            picture = cam.picture(len(cam) // 2)
+            self.assertEqual(picture.kind, "rgb")
+            self.assertEqual(picture.pixels.shape, (240, 320, 3))
+        finally:
+            log.close()
+
+    def test_recordings_are_never_overwritten(self):
+        self.record(seconds=4.0)
+        log = live_log_from(stream_records())
+        with self.assertRaises(FileExistsError):
+            d455.BagRecorder(self.tmp / "d455_bag", log)
+
+    def test_bag_converts_to_a_calibration_session(self):
+        from zstudio.engine import find_executable
+        from zstudio.logs import open_log
+        from zstudio.stream import TRACK_BINARY, convert_to_session
+
+        if not find_executable(TRACK_BINARY):
+            self.skipTest(f"{TRACK_BINARY} is not built")
+        self.record()
+        log = open_log(self.tmp / "d455_bag")
+        try:
+            summary = convert_to_session(
+                log, self.tmp / "session.bin", log.cameras, log.imus[0]
+            )
+        finally:
+            log.close()
+        self.assertTrue((self.tmp / "session.bin").is_file())
+        self.assertTrue(summary)
+
+
+class LiveVio(unittest.TestCase):
+    def test_openvins_runs_on_the_live_stream(self):
+        from zstudio.stream import VioRun, find_replay_binary
+        from zstudio.vioconfig import generate, list_templates
+
+        binary = find_replay_binary()
+        if not binary:
+            self.skipTest("ov_msckf_replay is not built")
+        if "d455" not in list_templates():
+            self.skipTest("d455 preset not installed")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        records = stream_records(seconds=8.0)
+        bridge = FakeBridge(records, realtime=True)
+        log = d455.LiveLog([(2, "RGB")], imu=True)
+        connection = d455.BridgeConnection(bridge.port)
+        run = None
+        for record in connection.records():
+            log.append(record)
+            if run is None and log.ready:
+                config, _notes = generate(
+                    log, log.cameras, log.imus[0], tmp / "config", template="d455"
+                )
+                run = VioRun().start_live(
+                    config, log, log.cameras, log.imus[0], binary=binary
+                )
+        connection.close()
+        self.assertIsNotNone(run, "the live log never became ready")
+        deadline = time.monotonic() + 5
+        while run.running and time.monotonic() < deadline and len(run.frame_times[0]) < 100:
+            time.sleep(0.05)
+        run.stop()
+        run.wait(5)
+        streamed = len(run.frame_times[0])
+        self.assertGreater(streamed, 100, "frames after readiness reach the estimator")
+        self.assertEqual(run.error, "", run.error)
+        records = run.poll()
+        finished = [
+            r.text for r in records if type(r).__name__ == "VioMessage" and r.text.startswith("finished:")
+        ]
+        self.assertTrue(finished, "the estimator ended its stream normally")
+        # Frames must be *processed*, not only delivered. With -ffinite-math-only
+        # the camera-IMU offset read as garbage and the camera buffer held every
+        # frame until it overflowed: all of them "dropped by the ingest".
+        import re
+
+        match = re.search(r"(\d+) frames pushed, (\d+) updates, (\d+) dropped by the ingest", finished[0])
+        pushed, updates, dropped = map(int, match.groups())
+        self.assertGreater(updates, 0.9 * pushed, finished[0])
+        self.assertLessEqual(dropped, 0.1 * pushed, finished[0])
+
+
+class LiveCalibrationTest(unittest.TestCase):
+    def test_status_lines_parse(self):
+        from zstudio.stream import LiveCalibration
+
+        status = LiveCalibration.parse_status(
+            "[live] t=12.5 state=COLLECT retained=7 fusable=5 min_eig=3.200e-02 ready=1 prompt=rotate about roll\n"
+        )
+        self.assertEqual(status["state"], "COLLECT")
+        self.assertEqual((status["retained"], status["fusable"]), (7, 5))
+        self.assertTrue(status["ready"])
+        self.assertEqual(status["prompt"], "rotate about roll")
+        self.assertIsNone(LiveCalibration.parse_status("[session] -> COLLECT (bootstrap complete)"))
+
+    def test_command_streams_seeds_and_weights(self):
+        from zstudio.engine import live_calibration_command
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        binary = tmp / "ov_zcalibrate"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        _, args = live_calibration_command(
+            str(binary), tmp / "s.bin", tmp / "c.yaml", tmp / "c.json",
+            noise=d455.IMU_NOISE, seed=([0, 0, 0, 1], [0.03, 0.007, 0.016]),
+        )
+        self.assertEqual(args[:2], ["--stream", str(tmp / "s.bin")])
+        self.assertIn("--stop-when-ready", args)
+        self.assertIn("--temperature-unavailable", args)
+        i = args.index("--noise")
+        self.assertEqual([float(v) for v in args[i + 1 : i + 5]], list(d455.IMU_NOISE))
+        i = args.index("--seed-pos")
+        self.assertEqual([float(v) for v in args[i + 1 : i + 4]], [0.03, 0.007, 0.016])
+        (tmp / "c.yaml").write_text("")
+        with self.assertRaises(ValueError):
+            live_calibration_command(str(binary), tmp / "s.bin", tmp / "c.yaml", tmp / "c.json")
+
+    def test_live_session_matches_a_replay_of_its_record(self):
+        from zstudio.engine import find_executable, live_calibration_command
+        from zstudio.stream import LiveCalibration
+
+        engine = find_executable("ov_zcalibrate")
+        if not engine:
+            self.skipTest("ov_zcalibrate is not built")
+        if "--stream" not in subprocess.run([engine], capture_output=True, text=True).stdout:
+            self.skipTest("this ov_zcalibrate has no --stream mode")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        log = d455.LiveLog([(2, "RGB")], imu=True)
+        bridge = FakeBridge(stream_records(seconds=8.0))
+        connection = d455.BridgeConnection(bridge.port)
+        run, statuses = None, []
+        for record in connection.records():
+            log.append(record)
+            if run is None and log.ready:
+                program, args = live_calibration_command(
+                    engine, tmp / "live.bin", tmp / "live.yaml", tmp / "live.json",
+                    noise=d455.IMU_NOISE, stop_when_ready=False,
+                )
+                run = LiveCalibration().start([program] + args, log, log.cameras)
+        connection.close()
+        self.assertIsNotNone(run, "the live log never became ready")
+        time.sleep(1.0)
+        run.finish()
+        code = run.wait(120)
+        output = "".join(run.poll_lines())
+        statuses = [s for s in map(LiveCalibration.parse_status, output.splitlines()) if s]
+        self.assertTrue(statuses, output[-2000:])
+        self.assertEqual(statuses[0]["state"], "SETTLE")
+        self.assertIn("BOOTSTRAP", {s["state"] for s in statuses}, "a still start captures the bias")
+        self.assertEqual(code, 2, output[-2000:])  # synthetic data never reaches collection
+        live = json.loads((tmp / "live.json").read_text())
+        self.assertEqual(live["session"]["source"]["kind"], "stream")
+        self.assertTrue((tmp / "live.bin").is_file(), "the live session is recorded")
+        replay = subprocess.run(
+            [engine, "--replay", str(tmp / "live.bin"), "--out", str(tmp / "r.yaml"),
+             "--report-json", str(tmp / "r.json"), "--temperature-unavailable"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(replay.returncode, code, replay.stdout[-2000:])
+        again = json.loads((tmp / "r.json").read_text())
+        self.assertEqual(again["verdict"], live["verdict"])
+        self.assertEqual(again["collection"], live["collection"])
+
+
+class SourceRobustness(unittest.TestCase):
+    def test_malformed_stream_reconnects_instead_of_ending_the_source(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5.QtCore import QCoreApplication
+        from zstudio.sources import RosSource, SourceSettings
+
+        app = QCoreApplication.instance() or QCoreApplication([])
+        bad = [stream_records(seconds=0.2)[0], b"XXXX" + bytes(20)]
+        bridge = FakeBridge(bad)
+        profile = json.loads((HERE.parent / "config" / "d455_direct.json").read_text())
+        source = RosSource(SourceSettings(**{**profile, "bridge_port": bridge.port}))
+        problems = []
+        source.problem.connect(problems.append)
+        source.start()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not any("stream error" in p for p in problems):
+            app.processEvents()
+            time.sleep(0.02)
+        self.assertTrue(source.isRunning(), "the source keeps trying to reconnect")
+        source.requestInterruption()
+        self.assertTrue(source.wait(5000))
+        self.assertTrue(any("stream error" in p for p in problems), problems)
+
+
+class DialogTest(unittest.TestCase):
+    def test_saved_ir_setup_survives_reopening_the_dialog(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5.QtWidgets import QApplication
+        from zstudio.dialogs import SourceDialog
+        from zstudio.sources import SourceSettings
+
+        app = qt_app()
+        saved = SourceSettings(
+            transport="D455 (direct)",
+            camera_name="Left IR",
+            image_topic="d455://infra1",
+            info_topic="d455://infra1",
+            imu_topic=d455.IMU_TOPIC,
+            extra_cameras=[
+                {"camera_name": "Right IR", "image_topic": "d455://infra2", "info_topic": "d455://infra2"}
+            ],
+        )
+        dialog = SourceDialog(saved)
+        topics = [c["image_topic"] for c in dialog.settings().camera_sources()]
+        self.assertEqual(topics, ["d455://infra1", "d455://infra2"])
+        dialog.transport.setCurrentText("ROS 2")
+        dialog.fields["image_topic"].setCurrentText("/camera/image_raw")
+        dialog.transport.setCurrentText("D455 (direct)")
+        self.assertEqual(dialog.settings().image_topic, "d455://color")
+        dispose(dialog)
+
+
+class WindowIntegration(unittest.TestCase):
+    """Connect -> live VIO page -> record a bag -> the bag opens for calibration."""
+
+    def test_connect_offer_live_vio_record_and_open(self):
+        try:
+            d455._bag_api()
+        except RuntimeError:
+            self.skipTest("rosbags is not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5.QtCore import QSettings
+        from PyQt5.QtWidgets import QApplication
+        import zstudio.window as window_module
+        from zstudio.sources import SourceSettings
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        prefs = str(tmp / "prefs.ini")  # never touch the user's real preferences
+        original = window_module.QSettings
+        window_module.QSettings = lambda *args: original(prefs, QSettings.IniFormat)
+        self.addCleanup(setattr, window_module, "QSettings", original)
+        app = qt_app()
+
+        def wait(condition, seconds):
+            deadline = time.monotonic() + seconds
+            while not condition() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            return condition()
+
+        bridge = FakeBridge(stream_records(seconds=9.0), realtime=True)
+        profile = json.loads((HERE.parent / "config" / "d455_direct.json").read_text())
+        settings = SourceSettings(**{**profile, "bridge_port": bridge.port})
+        window = window_module.StudioWindow()
+
+        def teardown():
+            from PyQt5 import sip
+
+            if not sip.isdeleted(window):
+                window._disconnect_source()  # joins the source thread
+                window.close()
+                dispose(window)
+
+        self.addCleanup(teardown)
+        window.start_source(settings)
+        self.assertTrue(wait(lambda: window.live_log is not None, 8), "live log offered")
+        self.assertIs(window.vio_page.log, window.live_log)
+        self.assertTrue(window.vio_page.is_live)
+        self.assertEqual(window.vio_page.run_button.text(), "Run VIO live")
+        self.assertTrue(window.vio_page.run_button.isEnabled())
+        self.assertTrue(window._can_record())
+        bag = tmp / "d455_bag"
+        window.start_bag_recording(bag)
+        self.assertTrue(window.capture_active)
+        wait(lambda: False, 1.5)
+        window.stop_capture()
+        self.assertFalse(window.capture_active)
+        sidecar = json.loads(Path(str(bag) + ".capture.json").read_text())
+        self.assertNotIn("failed", sidecar)  # written from the GUI thread, drained elsewhere
+        self.assertGreater(sidecar["messages"]["/camera/camera/imu"], 300)
+        self.assertTrue(
+            wait(lambda: window.log_source is not None, 15), "the recording opens as a log"
+        )
+        self.assertEqual(window.log_source.path.resolve(), bag.resolve())
+        window._disconnect_source()
+        self.assertIsNone(window.live_log)
+
+
+class LiveCalibrationWindow(unittest.TestCase):
+    """Calibrate page: Live D455 source -> guidance -> Finish & solve -> report."""
+
+    def test_calibrate_live_from_the_page(self):
+        from zstudio.engine import find_executable
+
+        engine = find_executable("ov_zcalibrate")
+        if not engine or "--stream" not in subprocess.run([engine], capture_output=True, text=True).stdout:
+            self.skipTest("ov_zcalibrate with --stream is not built")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5.QtCore import QSettings
+        from PyQt5.QtWidgets import QApplication
+        import zstudio.window as window_module
+        from zstudio.sources import SourceSettings
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        original = window_module.QSettings
+        window_module.QSettings = lambda *args: original(str(tmp / "prefs.ini"), QSettings.IniFormat)
+        self.addCleanup(setattr, window_module, "QSettings", original)
+        app = qt_app()
+
+        def wait(condition, seconds):
+            deadline = time.monotonic() + seconds
+            while not condition() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            return condition()
+
+        bridge = FakeBridge(stream_records(seconds=12.0), realtime=True)
+        profile = json.loads((HERE.parent / "config" / "d455_direct.json").read_text())
+        window = window_module.StudioWindow()
+
+        def teardown():
+            from PyQt5 import sip
+
+            if not sip.isdeleted(window):
+                if window.live_calibration is not None:
+                    window.live_calibration.cancel()
+                    window.live_calibration.wait(10)
+                window._disconnect_source()
+                window.close()
+                dispose(window)
+
+        self.addCleanup(teardown)
+        window.start_source(SourceSettings(**{**profile, "bridge_port": bridge.port}))
+        self.assertTrue(wait(lambda: window.live_log is not None, 8), "live log offered")
+        page = window.calibration_page
+        self.assertTrue(any(b.value == "live" and b.isEnabled() for b in page.source.buttons))
+        page.source.set_value("live", emit=True)
+        page.output_dir.setText(str(tmp))
+        page.live_stop_ready.setChecked(False)
+        window.start_calibration()
+        self.assertIsNotNone(window.live_calibration, "a live session started")
+        self.assertTrue(page.finish_button.isVisible() or not window.isVisible())
+        self.assertTrue(wait(lambda: page.guidance.text() != "" and window.stage in ("SETTLE", "BOOTSTRAP"), 10))
+        wait(lambda: window.stage == "BOOTSTRAP", 6)
+        window.finish_live_calibration()
+        self.assertTrue(wait(lambda: not window.job_active, 120), "the session solved or stopped")
+        self.assertIsNotNone(window.report, "the report is shown")
+        self.assertTrue(Path(window.pending_report).is_file())
+        self.assertTrue(list(tmp.glob("d455_live_*.bin")), "the live session was recorded")
+
+
+class Rectifier(unittest.TestCase):
+    def test_matches_opencv_initundistortrectifymap(self):
+        tool = os.environ.get("ZSTUDIO_RECTIFY_TOOL", "")
+        if not tool or not os.access(tool, os.X_OK):
+            self.skipTest("set ZSTUDIO_RECTIFY_TOOL (built by the zstudio CMake tests)")
+        try:
+            import cv2
+        except ImportError:
+            self.skipTest("OpenCV Python bindings are not installed")
+        w, h = 640, 480
+        D = (-0.0553, 0.0661, -0.0006, 0.0009, -0.0213)
+        rng = np.random.default_rng(1)
+        yy, xx = np.mgrid[0:h, 0:w]
+        image = np.dstack(
+            [(xx * 7 + yy * 3) % 256, np.sin(xx / 9.0) * 120 + 128, rng.integers(0, 256, (h, w))]
+        ).astype(np.uint8)
+        done = subprocess.run(
+            [tool, str(w), str(h), "3", *map(str, K + D)],
+            input=image.tobytes(),
+            capture_output=True,
+            check=True,
+        )
+        ours = np.frombuffer(done.stdout, np.uint8).reshape(h, w, 3).astype(int)
+        k = np.array([[K[0], 0, K[2]], [0, K[1], K[3]], [0, 0, 1]])
+        maps = cv2.initUndistortRectifyMap(k, np.array(D), np.eye(3), k, (w, h), cv2.CV_32FC1)
+        reference = cv2.remap(image, *maps, interpolation=cv2.INTER_LINEAR).astype(int)
+        self.assertLessEqual(int(np.abs(ours - reference).max()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

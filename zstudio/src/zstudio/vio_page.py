@@ -58,6 +58,10 @@ from .widgets import (
 
 # A hand-held / drone log moving faster than this is a diverged estimate, not motion.
 DIVERGED_SPEED = 30.0
+# Live sources (D455 direct) are handheld or on ground robots: a faster estimate,
+# or a position uncertainty this large, has lost the scene. The live run restarts.
+LIVE_DIVERGED_SPEED = 10.0  # m/s
+LIVE_DIVERGED_SIGMA = 10.0  # m
 
 SPEEDS = (
     ("As fast as possible", 0.0),
@@ -199,13 +203,17 @@ class VioPage(QWidget):
         )
         self.subtitle.setWordWrap(True)
         self.run_button = button("Run VIO", self.start, "play", True)
+        # Shown when a live source became ready while another run was active.
+        self.live_button = button("Use live D455", self._use_live, "play")
+        self.live_button.hide()
+        self._pending_live = None
         self.stop_button = button("Stop", self.stop, "stop")
         self.stop_button.setEnabled(False)
         self.save_button = button("Save trajectory…", self.save_trajectory, "download")
         self.folder_button = button("Run folder", self.open_folder, "folder")
         titles = QVBoxLayout()
         titles.setSpacing(3)
-        titles.addLayout(row(self.status, self.title, None))
+        titles.addLayout(row(self.status, self.title, None, self.live_button))
         titles.addWidget(self.subtitle)
         more = button("More", None)
         menu = QMenu(more)
@@ -454,6 +462,7 @@ class VioPage(QWidget):
         if self.run is not None and log is not self.log:
             self.stop()
         self.log = log
+        self._update_live_button()
         self.results = VioResults()
         self.run_grid = OPENVINS_GRID
         self.config_path = None
@@ -479,7 +488,13 @@ class VioPage(QWidget):
             self._set_editor(None)
             return
         self.title.setText(f"{log.name} · {log.format_label}")
-        self.status.setText("READY" if enabled else "NEEDS IMU + CAMERA")
+        live = self.is_live
+        for widget in (self.start_time, self.end_time, self.speed):
+            widget.setEnabled(not live)
+        self.run_button.setText("Run VIO live" if live else "Run VIO")
+        self.status.setText(
+            ("LIVE · READY" if live else "READY") if enabled else "NEEDS IMU + CAMERA"
+        )
         set_pill_color(self.status, TEAL if enabled else AMBER)
         with_intrinsics = sum(1 for cam in log.cameras if cam.intrinsics is not None)
         self.template_cameras.setChecked(with_intrinsics == 0 and bool(log.cameras))
@@ -531,6 +546,27 @@ class VioPage(QWidget):
         self.range.set_bounds(log.start, max(log.end, log.start + 1e-3))
         self._set_editor(None)
         self._refresh_stats()
+
+    def offer_live(self, log):
+        """A live source is ready (None: gone). Switch to it unless a run is active."""
+        self._pending_live = log
+        if log is not None and self.run is None:
+            self.set_log(log)
+        self._update_live_button()
+
+    def _use_live(self):
+        if self._pending_live is not None and self.run is None:
+            self.set_log(self._pending_live)
+
+    def _update_live_button(self):
+        pending = getattr(self, "_pending_live", None)
+        self.live_button.setVisible(pending is not None and self.log is not pending)
+        self.live_button.setEnabled(self.run is None)
+
+    @property
+    def is_live(self):
+        """True for a growing source (D455 direct): VIO runs on arriving data."""
+        return bool(getattr(self.log, "live", False))
 
     def set_inspection(self, inspection):
         self.inspection = inspection
@@ -727,9 +763,11 @@ class VioPage(QWidget):
             self.notify.emit(f"Could not set use_gpu: {error}", True)
 
     # -- run -------------------------------------------------------------------------
-    def start(self):
+    def start(self, restart=False):
         if self.log is None or self.run is not None:
             return
+        if not restart:
+            self.live_restarts = 0
         if self.config_path is None:
             self.generate()
             if self.config_path is None:
@@ -744,20 +782,30 @@ class VioPage(QWidget):
             self.results = VioResults()
             self.console.clear()
             self.run = VioRun()
-            self.run.start(
-                str(self.config_path),
-                self.log,
-                cameras,
-                imu,
-                binary=binary,
-                tum_path=str(
-                    (self.run_dir or self.config_path.parent) / "trajectory_tum.txt"
-                ),
-                realtime=float(self.speed.currentData() or 0.0),
-                start=self.start_time.value(),
-                end=self.end_time.value(),
-                on_line=self._line,
-            )
+            tum_path = str((self.run_dir or self.config_path.parent) / "trajectory_tum.txt")
+            if self.is_live:
+                self.run.start_live(
+                    str(self.config_path),
+                    self.log,
+                    cameras,
+                    imu,
+                    binary=binary,
+                    tum_path=tum_path,
+                    on_line=self._line,
+                )
+            else:
+                self.run.start(
+                    str(self.config_path),
+                    self.log,
+                    cameras,
+                    imu,
+                    binary=binary,
+                    tum_path=tum_path,
+                    realtime=float(self.speed.currentData() or 0.0),
+                    start=self.start_time.value(),
+                    end=self.end_time.value(),
+                    on_line=self._line,
+                )
         except Exception as error:
             self.run = None
             self.notify.emit(f"VIO could not start: {error}", True)
@@ -782,6 +830,25 @@ class VioPage(QWidget):
             self.run.stop()
             self._poll()
 
+    def _restart_live(self, run, why):
+        """A live run diverged: restart the estimator on the arriving data."""
+        if run is not self.run or not self.is_live:
+            return
+        self.live_restarts = getattr(self, "live_restarts", 0) + 1
+        self.timer.stop()
+        run.stop()
+        self.run = None
+        self.start(restart=True)
+        if self.run is not None:
+            self.console.appendPlainText(
+                f"[vio] diverged ({why}); estimator restarted ({self.live_restarts} so far)"
+            )
+            self.notes.setText(
+                f"Diverged ({why}) and restarted {self.live_restarts}x. Hold the camera still "
+                "for a moment to re-initialize; avoid fast rotation in dim light (motion blur)."
+            )
+        self.notify.emit(f"Live VIO diverged ({why}); restarted the estimator.", True)
+
     def _line(self, text):
         self._pending_lines = getattr(self, "_pending_lines", [])
         self._pending_lines.append(text)
@@ -801,11 +868,14 @@ class VioPage(QWidget):
         for text in getattr(self, "_pending_lines", [])[:]:
             self.console.appendPlainText(text.rstrip("\n"))
         self._pending_lines = []
+        if self.is_live:  # the timeline grows with the source
+            self.range.set_bounds(self.log.start, max(self.log.end, self.log.start + 1e-3))
         changed = False
         for record in run.poll():
             kind = type(record).__name__
             if kind == "VioState":
                 self.results.add_state(record)
+                self._last_sigma_pos = getattr(record, "sigma_pos", None)
                 changed = True
             elif kind == "VioPoints":
                 self.results.add_points(record)
@@ -826,6 +896,15 @@ class VioPage(QWidget):
             if self.live:
                 self.seek.emit(float(t[-1]))
             speed = float(np.linalg.norm(self.results.v[-1])) if self.results.v else 0.0
+            if self.is_live and self.results.initialized_at is not None and not getattr(self, "diverged", False):
+                sigma_pos = getattr(self, "_last_sigma_pos", None)
+                sigma = float(np.max(sigma_pos)) if sigma_pos is not None else 0.0
+                if speed > LIVE_DIVERGED_SPEED or sigma > LIVE_DIVERGED_SIGMA:
+                    self.diverged = True
+                    why = (
+                        f"speed {speed:.1f} m/s" if speed > LIVE_DIVERGED_SPEED else f"position sigma {sigma:.1f} m"
+                    )
+                    QTimer.singleShot(0, lambda run=run, why=why: self._restart_live(run, why))
             if speed > DIVERGED_SPEED and not getattr(self, "diverged", False):
                 self.diverged = True
                 self.notes.setText(
@@ -857,6 +936,7 @@ class VioPage(QWidget):
                 )
             self.run_button.setEnabled(True)
             self.stop_button.setEnabled(False)
+            self.live_button.setEnabled(True)
             self.last_run = run
             summary = getattr(run, "summary", None)
             if summary:

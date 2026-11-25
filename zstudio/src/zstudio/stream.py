@@ -42,7 +42,13 @@ import numpy as np
 
 from .engine import find_executable
 from .logs import BagLog, LogError
-from .media import black_level_for, decode_bytes, ros_image_to_picture, to_gray8
+from .media import (
+    Picture,
+    black_level_for,
+    decode_bytes,
+    ros_image_to_picture,
+    to_gray8,
+)
 
 SENSOR_MAGIC = b"OVSS"
 RESULT_MAGIC = b"OVVR"
@@ -51,6 +57,7 @@ MAX_CAMERAS = 16
 MAX_PIXELS = 40_000_000
 MAX_DISTORTION = 16
 REPLAY_BINARY = "ov_msckf_replay"
+LIVE_MAX_QUEUED_FRAMES = 3  # per camera, between the live source and ov_msckf_replay
 TRACK_BINARY = "ov_zcalib_track"
 BUILD_DIRS = ("build", "build-studio", "build-host", "build_native", "build-ocl-host")
 
@@ -842,6 +849,197 @@ def read_results(fileobj):
 
 
 # ---------------------------------------------------------------------------
+# Live sources (D455 direct)
+# ---------------------------------------------------------------------------
+LIVE_CALIBRATION_QUEUED_FRAMES = 30  # per camera: calibration tolerates latency, not gaps
+
+
+def feed_live(live, cameras, subscription, stdin, stop, offset=1.0, on_frame=None):
+    """Write a ``LiveLog`` subscription to ``stdin`` as sensor stream v1 until ``stop()``.
+
+    Declares ``cameras`` (stream ids 0..n-1 in that order), forwards IMU samples
+    and those cameras' frames (mono8) on the live log's time base plus
+    ``offset`` (consumers need t > 0), and ends with the end record so the
+    consumer finishes normally. ``on_frame(i, t)`` sees each streamed frame's
+    live time. Pipe errors propagate. Returns frame/IMU/drop counts.
+    """
+    import queue as _queue
+
+    from .d455_direct import Image, Imu
+
+    index = {cam.stream: i for i, cam in enumerate(cameras)}
+    writer = SensorStreamWriter(stdin)
+    frames = imus = 0
+    epoch = None
+    for i, cam in enumerate(cameras):
+        writer.camera(i, cam.width, cam.height, cam.intrinsics, 0.0, cam.name)
+    stdin.flush()
+    while not stop():
+        try:
+            record = subscription.get(timeout=0.1)
+        except _queue.Empty:
+            continue
+        epoch = live.epoch_ns if epoch is None else epoch
+        while record is not None:
+            if isinstance(record, Imu):
+                t = (round(record.t * 1e9) - epoch) * 1e-9
+                writer.imu(t + offset, record.gyro, record.accel)
+                imus += 1
+            elif isinstance(record, Image) and record.stream in index:
+                i = index[record.stream]
+                t = (round(record.stamp * 1e9) - epoch) * 1e-9
+                kind = "mono8" if record.pixels.ndim == 2 else "rgb"
+                gray = to_gray8(Picture(kind, record.pixels))
+                writer.frame(i, t + offset, record.exposure_s, gray)
+                frames += 1
+                if on_frame is not None:
+                    on_frame(i, t)
+            try:
+                record = subscription.get_nowait()
+            except _queue.Empty:
+                record = None
+        stdin.flush()
+    writer.end()
+    stdin.flush()
+    return {"frames": frames, "imu": imus, "dropped_frames": subscription.dropped_images}
+
+
+class LiveCalibration:
+    """``ov_zcalibrate --stream`` fed from a ``LiveLog``; never blocks the caller.
+
+    The engine tracks the frames (recording its session file as it goes) and runs
+    the calibration session as the data arrives, printing a ``[live]`` status
+    line per second. ``finish()`` ends the stream so the engine solves with what
+    it has collected; ``cancel()`` stops it without a result.
+    """
+
+    STATUS = re.compile(
+        r"^\[live\] t=(?P<t>[-+\d.eE]+) state=(?P<state>\w+) retained=(?P<retained>\d+) "
+        r"fusable=(?P<fusable>\d+) min_eig=(?P<min_eig>\S+) ready=(?P<ready>[01]) prompt=(?P<prompt>.*)$"
+    )
+
+    def __init__(self):
+        self.process = None
+        self.cancelled = False
+        self.error = ""
+        self.stream_stats = None
+        self._finish = threading.Event()
+        self._lines = deque()
+        self._lock = threading.Lock()
+        self._threads = []
+
+    @classmethod
+    def parse_status(cls, line):
+        """A ``[live]`` status line as a dict (None for any other line)."""
+        match = cls.STATUS.match(line.strip())
+        if not match:
+            return None
+        status = match.groupdict()
+        status.update(
+            t=float(status["t"]),
+            retained=int(status["retained"]),
+            fusable=int(status["fusable"]),
+            min_eig=float(status["min_eig"]),
+            ready=status["ready"] == "1",
+            prompt=status["prompt"].strip(),
+        )
+        return status
+
+    def start(self, command, live, cameras):
+        if self.running:
+            raise RuntimeError("a live calibration is already running")
+        missing = [c.name for c in cameras if not c.intrinsics]
+        if missing or not cameras:
+            raise ValueError(
+                "live calibration needs cameras with intrinsics"
+                + (f" (missing: {', '.join(missing)})" if missing else "")
+            )
+        self.process = subprocess.Popen(
+            [str(part) for part in command],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        stdin = io.BufferedWriter(self.process.stdin, buffer_size=1 << 20)
+        subscription = live.subscribe(
+            max_images=LIVE_CALIBRATION_QUEUED_FRAMES * len(cameras)
+        )
+
+        def feed():
+            try:
+                self.stream_stats = feed_live(
+                    live,
+                    cameras,
+                    subscription,
+                    stdin,
+                    lambda: self._finish.is_set() or self.cancelled,
+                )
+            except (BrokenPipeError, ValueError, OSError) as error:
+                # The engine stops reading when it is done (ready, or aborted).
+                if self.process.poll() is None and not self.cancelled and not self._finish.is_set():
+                    self.error = f"streaming failed: {error}"
+            except Exception as error:
+                self.error = f"streaming failed: {error}"
+            finally:
+                live.unsubscribe(subscription)
+                try:
+                    stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+        def read():
+            try:
+                for raw in iter(self.process.stdout.readline, b""):
+                    with self._lock:
+                        self._lines.append(raw.decode("utf-8", errors="replace"))
+            finally:
+                self.process.stdout.close()
+
+        for target in (feed, read):
+            thread = threading.Thread(target=target, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        return self
+
+    def poll_lines(self):
+        with self._lock:
+            lines = list(self._lines)
+            self._lines.clear()
+        return lines
+
+    def finish(self):
+        """End collection: the engine solves, verifies and writes its outputs."""
+        self._finish.set()
+
+    def cancel(self):
+        """Stop without a result (the engine is terminated)."""
+        self.cancelled = True
+        self._finish.set()
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+
+    @property
+    def running(self):
+        return self.process is not None and self.process.poll() is None
+
+    @property
+    def returncode(self):
+        return None if self.process is None else self.process.poll()
+
+    def wait(self, timeout=None):
+        if self.process is None:
+            return None
+        try:
+            code = self.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+        for thread in self._threads:
+            thread.join(timeout=5)
+        return code
+
+
+# ---------------------------------------------------------------------------
 # Replay binaries
 # ---------------------------------------------------------------------------
 _CAPABILITIES = {}
@@ -943,6 +1141,7 @@ class VioRun:
         self.stream_stats = None
         self.ended = None
         self.missing_keys = []  # required configuration keys the estimator reported missing
+        self.live = False  # fed from a LiveLog (start_live) rather than a recorded log
 
     def start(
         self,
@@ -1022,6 +1221,10 @@ class VioRun:
                 except (OSError, ValueError):
                     pass
 
+        self._start_threads(feed)
+        return self
+
+    def _start_threads(self, feed):
         def results():
             reader = io.BufferedReader(self.process.stdout, buffer_size=1 << 16)
             try:
@@ -1060,6 +1263,85 @@ class VioRun:
             thread = threading.Thread(target=target, daemon=True)
             thread.start()
             self._threads.append(thread)
+
+    def start_live(
+        self, config_path, live, cameras, imu, binary=None, tum_path=None, on_line=None
+    ):
+        """Run OpenVINS on a growing ``LiveLog`` (D455 direct) in real time.
+
+        Records arriving after this call are streamed as they come; results use
+        the live log's time base (seconds since its first record). Runs until
+        ``stop()`` or until the source ends.
+        """
+        if self.running:
+            raise RuntimeError("a VIO run is already active")
+        binary = binary or find_replay_binary()
+        if not binary or not os.access(binary, os.X_OK):
+            raise FileNotFoundError(
+                f"{REPLAY_BINARY} was not found; build ov_msckf (its target ov_msckf_replay)"
+            )
+        if not Path(config_path).is_file():
+            raise FileNotFoundError(f"configuration {config_path} does not exist")
+        missing = [c.name for c in cameras if not c.intrinsics]
+        if missing or imu is None:
+            raise ValueError(
+                "live VIO needs camera intrinsics and an IMU"
+                + (f" (missing intrinsics: {', '.join(missing)})" if missing else "")
+            )
+        self.live = True
+        self.cameras = list(cameras)
+        self.frame_times = [np.empty(0) for _ in cameras]
+        self.stream_offset = 1.0  # first live sample is t = 0; OpenVINS needs t > 0
+        self.on_line = on_line
+        command = [
+            binary,
+            str(config_path),
+            "--time-offset",
+            repr(self.stream_offset),
+        ]
+        if tum_path:
+            command += ["--tum", str(tum_path)]
+        self.process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        stdin = io.BufferedWriter(self.process.stdin, buffer_size=1 << 20)
+        # Bounded: an estimator slower than real time gets the newest frames at
+        # bounded latency instead of an ever-growing backlog (IMU is never dropped).
+        subscription = live.subscribe(max_images=LIVE_MAX_QUEUED_FRAMES * len(cameras))
+
+        def frame_time(i, t):
+            self.frame_times[i] = np.append(self.frame_times[i], t)
+
+        def feed():
+            try:
+                self.stream_stats = feed_live(
+                    live,
+                    cameras,
+                    subscription,
+                    stdin,
+                    self._cancel.is_set,
+                    offset=self.stream_offset,
+                    on_frame=frame_time,
+                )
+            except (BrokenPipeError, ValueError, OSError) as error:
+                if not self._cancel.is_set() and self.process.poll() is None:
+                    self.error = f"streaming failed: {error}"
+                elif not self._cancel.is_set() and not self.error:
+                    self.error = f"estimator stopped while streaming ({error})"
+            except Exception as error:  # surfaced to the caller via .error
+                self.error = f"streaming failed: {error}"
+            finally:
+                live.unsubscribe(subscription)
+                try:
+                    stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+        self._start_threads(feed)
         return self
 
     def _explain(self, text):
@@ -1125,6 +1407,10 @@ class VioRun:
     def stop(self, timeout=3.0):
         """Cancel streaming, let the estimator exit, then terminate/kill if needed."""
         self._cancel.set()
+        if self.live and self._threads:
+            # The live feeder ends the stream with its end record, so the estimator
+            # finishes normally (summary, TUM file) instead of seeing a truncation.
+            self._threads[0].join(timeout=timeout)
         _stop_process(self.process, timeout)
         for thread in self._threads:
             thread.join(timeout=timeout)

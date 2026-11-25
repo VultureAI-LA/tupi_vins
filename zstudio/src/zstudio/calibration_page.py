@@ -2,7 +2,8 @@
 
 One primary action. The source is the open log (its checked cameras; frames
 are tracked with TrackKLT into a session first, or the engine's VOXL ingest is
-used for a single VOXL camera) or a recorded session file. A readiness list
+used for a single VOXL camera), a recorded session file, or a live D455 (the
+engine tracks and calibrates while the camera moves, guiding the motion). A readiness list
 shows what is missing before anything runs; the run panel follows the engine's
 own stages and output.
 """
@@ -54,6 +55,18 @@ PROFILES = (
 INTRINSICS = (("Fixed", 0), ("Refine", 1), ("Full", 2))
 
 
+# What to do with the camera while a live session is in each runner state.
+LIVE_GUIDANCE = {
+    "SETTLE": "Hold the camera still for about 2 s (gyro bias baseline).",
+    "BOOTSTRAP": "Rotate briskly about all three axes (tilt, pan, roll) with texture in view.",
+    "COLLECT": "Keep moving: rotate about every axis and add some translation.",
+    "THERMAL_HOLD": "The IMU temperature is changing; keep the camera moving gently.",
+    "SOLVE_REFINE": "Solving; the camera can rest.",
+    "VERIFY": "Verifying on held-out windows.",
+    "COMMIT": "Committing the calibration.",
+}
+
+
 def _check(ok, text, hint=False):
     mark, color = ("✓", GREEN) if ok else (("•", AMBER) if hint else ("✕", RED))
     widget = label(f"{mark}  {text}", 9.5, TEXT if ok else color)
@@ -64,6 +77,7 @@ def _check(ok, text, hint=False):
 class CalibrationPage(QWidget):
     run_requested = pyqtSignal()
     cancel_requested = pyqtSignal()
+    finish_requested = pyqtSignal()  # live: end collection and solve
     show_results = pyqtSignal()
     open_folder = pyqtSignal()
     help_requested = pyqtSignal(str)
@@ -72,6 +86,7 @@ class CalibrationPage(QWidget):
         super().__init__(parent)
         self.preferences = preferences
         self.log = None
+        self.live_log = None
         self.session_path = ""
         self.camera_boxes = []
         self.readouts = {}
@@ -92,7 +107,10 @@ class CalibrationPage(QWidget):
                 None,
             )
         )
-        self.source = Segmented((("Open log", "log"), ("Session file", "session")))
+        self.source = Segmented(
+            (("Open log", "log"), ("Session file", "session"), ("Live D455", "live"))
+        )
+        self.source.set_enabled_value("live", False)
         self.source.changed.connect(lambda *_: self._refresh())
         data.box.addWidget(self.source)
         self.log_box = QWidget()
@@ -123,6 +141,26 @@ class CalibrationPage(QWidget):
             row(self.session_edit, button("Choose…", self._choose_session))
         )
         data.box.addWidget(self.session_box)
+        self.live_box = QWidget()
+        live_layout = QVBoxLayout(self.live_box)
+        live_layout.setContentsMargins(0, 0, 0, 0)
+        live_layout.setSpacing(6)
+        live_caption = label(
+            "Calibrate while the D455 moves: the engine tracks the RGB camera, records a "
+            "replayable session and tells you what motion it still needs. Start still, then "
+            "rotate about every axis and translate.",
+            9,
+            MUTED,
+        )
+        live_caption.setWordWrap(True)
+        live_layout.addWidget(live_caption)
+        self.live_stop_ready = QCheckBox("Finish by itself when enough information is collected")
+        self.live_stop_ready.setChecked(True)
+        live_layout.addWidget(self.live_stop_ready)
+        self.live_seed = QCheckBox("Start from the D455 factory extrinsics (time offset stays blind)")
+        self.live_seed.setChecked(True)
+        live_layout.addWidget(self.live_seed)
+        data.box.addWidget(self.live_box)
         form.addWidget(data)
 
         # 2 · Solve ------------------------------------------------------------
@@ -217,8 +255,16 @@ class CalibrationPage(QWidget):
         self.run_button = button("Calibrate", self.run_requested.emit, "play", True)
         self.cancel_button = button("Cancel", self.cancel_requested.emit, "stop")
         self.cancel_button.hide()
-        side.box.addLayout(row(self.run_button, self.cancel_button, None))
+        self.finish_button = button("Finish & solve", self._finish, "play", True)
+        self.finish_button.hide()
+        side.box.addLayout(
+            row(self.run_button, self.finish_button, self.cancel_button, None)
+        )
         side.box.addSpacing(6)
+        self.guidance = label("", 12, TEXT, bold=True)
+        self.guidance.setWordWrap(True)
+        self.guidance.hide()
+        side.box.addWidget(self.guidance)
         self.status = label("Not started", 10, MUTED)
         self.status.setWordWrap(True)
         side.box.addWidget(self.status)
@@ -344,6 +390,7 @@ class CalibrationPage(QWidget):
         source = self.source.value()
         self.log_box.setVisible(source == "log")
         self.session_box.setVisible(source == "session")
+        self.live_box.setVisible(source == "live")
         self.profile.set_enabled_value("record", source == "session")
         if source == "log" and self.profile.value() == "record":
             self.profile.set_value(
@@ -412,6 +459,35 @@ class CalibrationPage(QWidget):
                             else "ov_zcalib_track not found: build ov_zcalib",
                         )
                     )
+        elif source == "live":
+            live = self.live_log
+            ok = live is not None and live.ready and bool(live.imus)
+            ready &= ok
+            self.checks.addWidget(
+                _check(
+                    ok,
+                    "Live D455 delivering RGB, IMU and its factory calibration"
+                    if ok
+                    else "Connect a D455 (direct) source and wait until it is ready",
+                )
+            )
+            if ok:
+                rate = live.imu_rate
+                fast = rate >= 200.0
+                ready &= fast
+                self.checks.addWidget(
+                    _check(fast, f"IMU {rate:.0f} Hz" + ("" if fast else " (needs at least 200 Hz)"))
+                )
+                exposure = live.device.get("exposure_ms")
+                self.checks.addWidget(
+                    _check(
+                        exposure is not None,
+                        f"Manual exposure {exposure:g} ms, exposure-centered stamps"
+                        if exposure is not None
+                        else "Auto-exposure: expect blur and a larger time offset",
+                        hint=exposure is None,
+                    )
+                )
         else:
             path = self.session_edit.text().strip()
             ok = bool(path) and Path(path).expanduser().is_file()
@@ -480,6 +556,18 @@ class CalibrationPage(QWidget):
                 raise ValueError("Choose a session file to calibrate.")
             out["session_path"] = path
             return out
+        if source == "live":
+            live = self.live_log
+            if live is None or not live.ready or not live.imus:
+                raise ValueError("The live D455 is not ready yet.")
+            out.update(
+                live=live,
+                cameras=list(live.cameras),
+                imu=live.imus[0],
+                stop_when_ready=self.live_stop_ready.isChecked(),
+                seed_factory=self.live_seed.isChecked(),
+            )
+            return out
         cams, imu = self.chosen_cameras(), self.chosen_imu()
         if self.log is None or not cams:
             raise ValueError("Select at least one camera with intrinsics.")
@@ -509,13 +597,20 @@ class CalibrationPage(QWidget):
 
     # -- run state ------------------------------------------------------------------
     def set_running(self, running):
+        live = running and self.source.value() == "live"
         self.run_button.setVisible(not running)
         self.cancel_button.setVisible(running)
         self.cancel_button.setEnabled(running)
+        self.finish_button.setVisible(live)
+        self.finish_button.setEnabled(live)
+        self.guidance.setVisible(live)
+        if live:
+            self.guidance.setText(LIVE_GUIDANCE["SETTLE"])
         for widget in (
             self.source,
             self.log_box,
             self.session_box,
+            self.live_box,
             self.advanced,
             self.profile,
             self.intrinsics,
@@ -552,6 +647,37 @@ class CalibrationPage(QWidget):
             f"color:{GREEN if ok else RED}; background:transparent;"
         )
         self.results_button.setVisible(True)
+
+    def set_live(self, log):
+        """Offer (or withdraw, with None) a live D455 as a calibration source."""
+        self.live_log = log
+        self.source.set_enabled_value("live", log is not None)
+        if log is None and self.source.value() == "live" and self.cancel_button.isHidden():
+            self.source.set_value("log" if self.log is not None else "session")
+        self._refresh()
+
+    def live_status(self, status):
+        """Show a live session's ``[live]`` status (see LiveCalibration.parse_status)."""
+        state = status["state"]
+        text = LIVE_GUIDANCE.get(state, state.replace("_", " ").title())
+        if state in ("COLLECT", "THERMAL_HOLD"):
+            if status["prompt"]:
+                text = status["prompt"][0].upper() + status["prompt"][1:]
+            text += f"  ·  {status['retained']} windows"
+            if status["ready"]:
+                text = (
+                    "Enough information collected. "
+                    + ("Finishing…" if self.live_stop_ready.isChecked() else "Press Finish & solve.")
+                )
+        self.guidance.setText(text)
+        self.guidance.setStyleSheet(
+            f"color:{GREEN if status['ready'] else TEXT}; background:transparent;"
+        )
+
+    def _finish(self):
+        self.finish_button.setEnabled(False)
+        self.guidance.setText("Finishing collection; solving…")
+        self.finish_requested.emit()
 
     def cancelling(self):
         self.cancel_button.setEnabled(False)

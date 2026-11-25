@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from .sources import SourceSettings, TopicDiscovery
+from .sources import D455_DIRECT, SourceSettings, TopicDiscovery
 from .widgets import MUTED, label
 
 
@@ -50,9 +50,15 @@ class SourceDialog(QDialog):
         form.setContentsMargins(18, 20, 18, 20)
         form.setSpacing(14)
         self.transport = QComboBox()
-        self.transport.addItems(["ROS 2", "ROS 1"])
+        self.transport.addItems(["ROS 2", "ROS 1", D455_DIRECT])
         self.transport.setCurrentText(settings.transport)
+        self.transport.setToolTip(
+            "D455 (direct): no ROS. Start the camera helper first with "
+            "sudo zstudio_d455_bridge. Live view, live VIO, and recording to a ROS 2 bag "
+            "for calibration; no ROS installation needed."
+        )
         form.addRow("Transport", self.transport)
+        self.bridge_port = settings.bridge_port
         self.camera_name = QLineEdit(settings.camera_name)
         form.addRow("Camera name", self.camera_name)
         self.reliable_images = QCheckBox("Request reliable image delivery")
@@ -202,12 +208,21 @@ class SourceDialog(QDialog):
         note.setWordWrap(True)
         form.addRow(note)
         tabs.addTab(page, "IMU weighting")
+        self.transport.currentTextChanged.connect(self._transport_changed)
+        self._transport_changed(self.transport.currentText())
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
         buttons.button(QDialogButtonBox.Ok).setText("Connect sensors")
         buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _transport_changed(self, transport):
+        direct = transport == D455_DIRECT
+        self.discover_button.setEnabled(not direct)
+        self.reliable_images.setEnabled(not direct)
+        if direct and not self.fields["image_topic"].currentText().startswith("d455://"):
+            self._d455()  # coming from a ROS setup; a saved D455 setup (e.g. --ir) is kept
 
     def settings(self):
         values = {
@@ -224,6 +239,7 @@ class SourceDialog(QDialog):
             camera_name=self.camera_name.text().strip() or "Camera 00",
             extra_cameras=self._extra_settings(),
             reliable_images=self.reliable_images.isChecked(),
+            bridge_port=self.bridge_port,
             **values,
         )
 
@@ -274,6 +290,9 @@ class SourceDialog(QDialog):
         return result
 
     def _d455(self):
+        if self.transport.currentText() == D455_DIRECT:
+            self._d455_direct()
+            return
         self.reliable_images.setChecked(True)
         self.camera_name.setText("Left IR · D4 rectified")
         self.fields["image_topic"].setCurrentText("/zcalib/d455/infra1/image")
@@ -295,6 +314,18 @@ class SourceDialog(QDialog):
                     exposure_s=0.01,
                 )
             )
+
+    def _d455_direct(self):
+        """zstudio_d455_bridge defaults: RGB plus IMU. Add d455://infra1 and
+        d455://infra2 cameras when the bridge runs with --ir."""
+        self.camera_name.setText("RGB")
+        self.fields["image_topic"].setCurrentText("d455://color")
+        self.fields["info_topic"].setCurrentText("d455://color")
+        self.fields["imu_topic"].setCurrentText("d455://imu")
+        self.fields["readout_s"].setValue(0)
+        self.fields["exposure_s"].setValue(0)
+        self.reference.setCurrentIndex(0)
+        self.extra_table.setRowCount(0)
 
     def accept(self):
         try:

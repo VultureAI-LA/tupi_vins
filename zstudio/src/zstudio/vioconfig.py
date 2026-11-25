@@ -32,6 +32,7 @@ Stamps streamed from logs are already center-row mid-exposure (see
 """
 
 from datetime import datetime
+import json
 import math
 import os
 from pathlib import Path
@@ -43,6 +44,7 @@ from .params import ParamFile, ParamSet
 
 ESTIMATOR = "estimator_config.yaml"
 GLOBAL_TEMPLATE = "euroc_mav"
+D455_TEMPLATE = "d455"  # RealSense D455: live D455 (direct) and its recorded bags
 VOXL_TEMPLATE = "voxl_sim"
 _OUTPUT_KEYS = ("record_timing_filepath", "filepath_est", "filepath_std", "filepath_gt")
 _IMU_INTRINSICS = {
@@ -139,7 +141,8 @@ def template_path(name):
 
 def default_template(log=None):
     names = list_templates()
-    preferred = VOXL_TEMPLATE if getattr(log, "kind", "") == "voxl" else GLOBAL_TEMPLATE
+    kind = "d455" if _is_d455(log) else getattr(log, "kind", "")
+    preferred = {"voxl": VOXL_TEMPLATE, "d455": D455_TEMPLATE}.get(kind, GLOBAL_TEMPLATE)
     for name in (preferred, GLOBAL_TEMPLATE):
         if name in names:
             return name
@@ -148,6 +151,20 @@ def default_template(log=None):
             "no OpenVINS config templates found; set OV_CONFIG_DIR to a directory of presets"
         )
     return names[0]
+
+
+def _is_d455(log):
+    """The live D455 source, or a bag written by its recorder (provenance sidecar)."""
+    if getattr(log, "kind", "") == "d455":
+        return True
+    path = getattr(log, "path", None)
+    if path is None:
+        return False
+    try:
+        sidecar = json.loads(Path(str(path) + ".capture.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(sidecar, dict) and sidecar.get("recorder") == "zstudio D455 (direct)"
 
 
 def _rate(times):

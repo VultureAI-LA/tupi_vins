@@ -88,6 +88,63 @@ def calibration_command(
     return binary, args
 
 
+def live_calibration_command(
+    binary,
+    record,
+    output,
+    report,
+    cam_mode=1,
+    budget=60.0,
+    threads=2,
+    noise=None,
+    seed=None,
+    stop_when_ready=True,
+    features=200,
+):
+    """``ov_zcalibrate --stream`` command for a live session; stdin carries the stream.
+
+    ``record`` is the session file the engine writes as it tracks (replayable);
+    ``noise`` = (w, wb, a, ab) calibration-weighting IMU densities; ``seed`` =
+    (q_ItoC JPL xyzw, p_IinC) seeds camera 0's extrinsics (e.g. a factory
+    calibration); the time offset always starts blind.
+    """
+    if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(
+            "Choose the built ov_zcalibrate executable in Calibration settings."
+        )
+    for path in (record, output, report):
+        if Path(path).exists():
+            raise ValueError(
+                "Choose new output filenames; existing calibration artifacts are preserved."
+            )
+    args = [
+        "--stream",
+        str(record),
+        "--out",
+        str(output),
+        "--report-json",
+        str(report),
+        "--cam-mode",
+        str(cam_mode),
+        "--solve-budget-s",
+        str(float(budget)),
+        "--threads",
+        str(threads),
+        "--features",
+        str(int(features)),
+        "--temperature-unavailable",
+    ]
+    if stop_when_ready:
+        args.append("--stop-when-ready")
+    if noise is not None:
+        args += ["--noise", *(repr(float(v)) for v in noise)]
+    if seed is not None:
+        q, p = seed
+        args += ["--seed-rot", *(repr(float(v)) for v in q)]
+        args += ["--seed-pos", *(repr(float(v)) for v in p)]
+    return binary, args
+
+
 def capture_command(binary, settings, record):
     if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
         raise ValueError(
@@ -95,6 +152,10 @@ def capture_command(binary, settings, record):
         )
     if Path(record).exists():
         raise ValueError("This recording already exists; choose a new filename.")
+    if not settings.is_ros:
+        raise ValueError(
+            f"ov_zcalib_capture needs ROS; {settings.transport} records ROS 2 bags instead."
+        )
     parameters = settings.capture_parameters(record)
     if settings.transport == "ROS 2":
         args = ["--ros-args"]

@@ -1,0 +1,12 @@
+{
+  "transport": "D455 (direct)",
+  "bridge_port": 47455,
+  "camera_name": "RGB",
+  "image_topic": "d455://color",
+  "info_topic": "d455://color",
+  "imu_topic": "d455://imu",
+  "timestamp_reference": "center",
+  "readout_s": 0.0,
+  "exposure_s": 0.0,
+  "extra_cameras": []
+}

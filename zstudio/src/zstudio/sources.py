@@ -4,12 +4,17 @@ from collections import deque
 from dataclasses import dataclass, field
 from threading import Lock
 import os
+import struct
 import time
 
 import numpy as np
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtGui import QImage
 from .model import Camera, Frame, POINT_DTYPE
+
+# ROS-free D455 transport (see d455_direct): zstudio_d455_bridge, run with sudo
+# on macOS, streams the camera over loopback; streams are named d455://<stream>.
+D455_DIRECT = "D455 (direct)"
 
 
 @dataclass
@@ -30,6 +35,11 @@ class SourceSettings:
     camera_name: str = "Camera 00"
     extra_cameras: list = field(default_factory=list)
     reliable_images: bool = False
+    bridge_port: int = 47455
+
+    @property
+    def is_ros(self):
+        return self.transport in ("ROS 2", "ROS 1")
 
     def camera_sources(self):
         keys = (
@@ -153,9 +163,16 @@ def image_from_message(message):
 class RosSource(QThread):
     state = pyqtSignal(str)
     problem = pyqtSignal(str)
+    live_ready = pyqtSignal(object)  # LiveLog, once a direct source has its calibration
+    # Summary dict of a bag recording the source ended on its own (write failure or
+    # source shutdown); a failed one carries "failed". Not emitted for stop_recording().
+    recording_ended = pyqtSignal(object)
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
+        # Python work here (decoding, numpy, sockets) needs a normal thread stack;
+        # QThread defaults to 512 KiB on macOS.
+        self.setStackSize(8 * 1024 * 1024)
         self.settings = settings
         self.lock = Lock()
         self.imu = deque(maxlen=16000)
@@ -174,6 +191,9 @@ class RosSource(QThread):
         ]
         self.imu_received_at = 0.0
         self._last_error = ""
+        self.live_log = None
+        self.recorder = None
+        self._recorder_lock = Lock()
 
     def snapshot(self, camera_index=0):
         with self.lock:
@@ -282,7 +302,9 @@ class RosSource(QThread):
 
     def run(self):
         try:
-            if self.settings.transport == "ROS 2":
+            if self.settings.transport == D455_DIRECT:
+                self._d455_direct()
+            elif self.settings.transport == "ROS 2":
                 self._ros2()
             else:
                 self._ros1()
@@ -350,6 +372,172 @@ class RosSource(QThread):
                 node.destroy_node()
             if context.ok():
                 context.shutdown()
+
+    # -- D455 (direct) --------------------------------------------------------
+    def _d455_direct(self):
+        from . import d455_direct as d455
+
+        streams = {}
+        for index, cam in enumerate(self.camera_settings):
+            stream = d455.STREAMS.get(cam["image_topic"])
+            if stream is None:
+                raise ValueError(
+                    f"{cam['image_topic']} is not a D455 stream; use one of "
+                    + ", ".join(d455.STREAMS)
+                )
+            streams[stream] = index
+        self.live_log = d455.LiveLog(
+            [(stream, self.camera_settings[i]["camera_name"]) for stream, i in streams.items()],
+            imu=bool(self.settings.imu_topic),
+        )
+        port = int(self.settings.bridge_port)
+        waiting_reported = False
+        try:
+            while not self.isInterruptionRequested():
+                try:
+                    connection = d455.BridgeConnection(port)
+                except OSError:
+                    if not waiting_reported:
+                        waiting_reported = True
+                        self.state.emit("Waiting for zstudio_d455_bridge")
+                        self.problem.emit(
+                            f"No D455 bridge on port {port}. In a terminal run: "
+                            "sudo zstudio_d455_bridge"
+                        )
+                    self.msleep(500)
+                    continue
+                try:
+                    self._d455_stream(connection, streams, d455)
+                except (ValueError, struct.error, OSError) as error:
+                    # A malformed stream drops this connection only; reconnect.
+                    self.problem.emit(f"D455 bridge stream error: {error}")
+                    self.msleep(500)
+                finally:
+                    connection.close()
+                if not self.isInterruptionRequested():
+                    # A recording keeps going across reconnects; the gap shows in its stamps.
+                    self.state.emit("D455 bridge disconnected · reconnecting")
+                    waiting_reported = False
+        finally:
+            self._end_recording("")
+
+    def _d455_stream(self, connection, streams, d455):
+        log, announced, stamp_kind = self.live_log, False, {}
+        for record in connection.records(self.isInterruptionRequested):
+            try:
+                log.append(record)
+                if isinstance(record, d455.Hello):
+                    device = record.device
+                    imu = (
+                        f" · IMU {device['imu_hz']} Hz" if device.get("imu") else " · no IMU"
+                    )
+                    self.state.emit(
+                        f"Connected · {device.get('name', 'RealSense')} {device.get('serial', '')}"
+                        f" · firmware {device.get('firmware', '?')}{imu}"
+                    )
+                    if device.get("imu") and device.get("imu_hz", 0) < d455.MIN_IMU_HZ:
+                        self.problem.emit(
+                            f"The D455 IMU runs at {device.get('imu_hz')} Hz; "
+                            f"calibration and VIO need at least {d455.MIN_IMU_HZ:.0f} Hz."
+                        )
+                elif isinstance(record, d455.Imu):
+                    with self.lock:
+                        self.imu.append((record.t, *record.gyro, *record.accel, 0.0))
+                        self.imu_received_at = time.monotonic()
+                elif isinstance(record, d455.Image) and record.stream in streams:
+                    self._d455_image(streams[record.stream], record)
+                    centered = record.exposure_centered
+                    if stamp_kind.get(record.stream) != centered:
+                        stamp_kind[record.stream] = centered
+                        name = self.camera_settings[streams[record.stream]]["camera_name"]
+                        self.state.emit(
+                            f"{name}: "
+                            + (
+                                "exposure-centered stamps from metadata"
+                                if centered
+                                else "frame timestamps (no exposure-center metadata)"
+                            )
+                        )
+                elif isinstance(record, d455.Info) and record.stream in streams:
+                    self._d455_info(streams[record.stream], record)
+                self._check_recorder()
+                if not announced and log.ready:
+                    announced = True
+                    self.live_ready.emit(log)
+            except Exception as error:
+                text = str(error)
+                if text != self._last_error:
+                    self._last_error = text
+                    self.problem.emit(text)
+
+    def _d455_image(self, index, record):
+        pixels = np.ascontiguousarray(record.pixels)
+        height, width = pixels.shape[:2]
+        if pixels.ndim == 2:
+            image = QImage(pixels.data, width, height, width, QImage.Format_Grayscale8)
+        else:
+            image = QImage(pixels.data, width, height, width * 3, QImage.Format_RGB888)
+        image = image.copy()
+        with self.lock:
+            cam = self.cameras[index]
+            cam.update(
+                image=image,
+                image_stamp=record.stamp,
+                received_at=time.monotonic(),
+                frame_id=self.camera_settings[index]["image_topic"],
+            )
+            cam["image_times"].append(record.stamp)
+
+    def _d455_info(self, index, info):
+        fx, fy, cx, cy = info.k
+        readout = self.camera_settings[index]["readout_s"]
+        cam = Camera(
+            width=info.width,
+            height=info.height,
+            k=[fx, fy, cx, cy],
+            d=list(info.d[:4]),
+            fisheye=False,
+            tr=readout,
+            rolling=readout > 0.0,
+        )
+        with self.lock:
+            self.cameras[index].update(camera=cam, info=True)
+
+    def _check_recorder(self):
+        """End a recording whose writer thread stopped on an error."""
+        with self._recorder_lock:
+            recorder = self.recorder
+        if recorder is not None and not recorder.running:
+            self._end_recording(recorder.failure or "the bag writer stopped")
+
+    def _end_recording(self, failure):
+        """The source ends a recording itself (write failure or shutdown)."""
+        with self._recorder_lock:
+            recorder, self.recorder = self.recorder, None
+        if recorder is None:
+            return
+        try:
+            summary = recorder.close(failure)
+        except Exception as error:
+            summary = {"path": str(recorder.path), "failed": f"{failure or error}"}
+        self.recording_ended.emit(summary)
+
+    def start_recording(self, path):
+        """Record the direct D455 into a ROS 2 bag at ``path`` (any thread)."""
+        from .d455_direct import BagRecorder
+
+        if self.live_log is None:
+            raise RuntimeError("Recording to a bag needs the D455 (direct) transport.")
+        with self._recorder_lock:
+            if self.recorder is not None:
+                raise RuntimeError("A recording is already running.")
+            self.recorder = BagRecorder(path, self.live_log)
+
+    def stop_recording(self):
+        """Finish the bag; returns its summary (None when not recording)."""
+        with self._recorder_lock:
+            recorder, self.recorder = self.recorder, None
+        return recorder.close() if recorder is not None else None
 
     def _ros1(self):
         import rospy

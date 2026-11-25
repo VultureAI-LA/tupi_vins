@@ -247,6 +247,11 @@ class StudioWindow(QMainWindow):
         self.log_source = None
         self.inspection = None
         self.provider = None
+        self.live_log = None  # D455 (direct): growing log offered to the VIO page
+        self.live_provider = None
+        self.live_calibration = None  # LiveCalibration while a live session runs
+        self.live_calibration_timer = QTimer(self)
+        self.live_calibration_timer.timeout.connect(self._poll_live_calibration)
         self.workers = []
         self._last_images = {}
         self.offset = 8.0
@@ -379,12 +384,13 @@ class StudioWindow(QMainWindow):
         self.inspect_page.channels_changed.connect(self._channels_changed)
         self.inspect_page.action.connect(self._inspect_action)
         self.pages.addWidget(self.inspect_page)
-        self.vio_page = VioPage(lambda: self.provider)
+        self.vio_page = VioPage(self._vio_provider)
         self.vio_page.seek.connect(self.seek_time)
         self.vio_page.notify.connect(self.notify)
         self.pages.addWidget(self.vio_page)
         self.calibration_page = CalibrationPage(self.preferences)
         self.calibration_page.run_requested.connect(self.start_calibration)
+        self.calibration_page.finish_requested.connect(self.finish_live_calibration)
         self.calibration_page.cancel_requested.connect(self.cancel_calibration)
         self.calibration_page.show_results.connect(lambda: self.navigate(PAGE_RESULTS))
         self.calibration_page.open_folder.connect(self.open_output_folder)
@@ -1668,6 +1674,10 @@ class StudioWindow(QMainWindow):
             lambda text: self.notify(text, True) if self.source is worker else None
         )
         worker.finished.connect(lambda: self._source_finished(worker))
+        worker.live_ready.connect(lambda log: self._live_ready(worker, log))
+        worker.recording_ended.connect(
+            lambda summary: self._recording_ended(worker, summary)
+        )
         self.camera_box.blockSignals(True)
         self.camera_box.clear()
         self.camera_box.addItems([cam["camera_name"] for cam in cameras])
@@ -1699,10 +1709,53 @@ class StudioWindow(QMainWindow):
             self.log(f"[{worker.settings.transport}] {text}\n")
 
     def _source_finished(self, worker):
+        from PyQt5 import sip
+
+        if sip.isdeleted(worker):
+            return  # its parent (this window) was destroyed before the queued signal arrived
         if self.source is worker:
             self.source = None
+            self._end_live()
             self._set_session(self.session)
         worker.deleteLater()
+
+    def _vio_provider(self):
+        if self.live_log is not None and self.vio_page.log is self.live_log:
+            return self.live_provider
+        return self.provider
+
+    def _live_ready(self, worker, log):
+        """A direct D455 delivered its calibration: offer it to VIO and recording."""
+        if self.source is not worker or self.live_log is log:
+            return
+        self._end_live()
+        self.live_log = log
+        self.live_provider = FrameProvider(log.cameras, parent=self)
+        self.vio_page.offer_live(log)
+        self.calibration_page.set_live(log)
+        imu = f" · IMU {log.imu_rate:.0f} Hz" if log.imus else " · no IMU"
+        where = (
+            "VIO can run live"
+            if self.vio_page.log is log
+            else "use it on the VIO page when the current run ends"
+        )
+        self.notify(f"D455 ready{imu}; {where}. Record writes a ROS 2 bag for calibration.")
+
+    def _end_live(self):
+        if self.live_log is None:
+            return
+        self.vio_page.offer_live(None)
+        self.calibration_page.set_live(None)
+        if self.live_calibration is not None:
+            self.live_calibration.finish()  # the source ended: solve what was collected
+        if self.vio_page.log is self.live_log:
+            self.vio_page.set_log(self.log_source)
+            if self.log_source is not None:
+                self.vio_page.set_inspection(self.inspection)
+        if self.live_provider is not None:
+            self.live_provider.stop()
+            self.live_provider.deleteLater()
+        self.live_log = self.live_provider = None
 
     def _disconnect_source(self):
         if self.source is None:
@@ -1716,6 +1769,7 @@ class StudioWindow(QMainWindow):
             )
             return False
         self.source = None
+        self._end_live()
         return True
 
     def _refresh_live(self):
@@ -1797,7 +1851,7 @@ class StudioWindow(QMainWindow):
             + (" · LIVE" if healthy else " · WAITING")
         )
         self.capture_button.setEnabled(
-            (healthy and snapshot["info"] and not self.job_active)
+            (healthy and snapshot["info"] and not self.job_active and self._can_record())
             or self.capture_active
         )
         if self.capture_finishing:
@@ -1891,6 +1945,9 @@ class StudioWindow(QMainWindow):
         self.calibration_page.set_running(True)
         self.capture_button.setEnabled(False)
         self.navigate(PAGE_CALIBRATION)
+        if cfg["source"] == "live":
+            self._start_live_calibration(cfg, directory, stamp, output, report)
+            return
         if cfg["source"] == "session":
             self._set_stage("SETTLE", "Replaying the session")
             self._launch_solver(cfg, cfg["session_path"], output, report)
@@ -1950,6 +2007,89 @@ class StudioWindow(QMainWindow):
                 )
             )
 
+    def _start_live_calibration(self, cfg, directory, stamp, output, report):
+        """D455 (direct): track and calibrate in ov_zcalibrate as the camera moves."""
+        from .d455_direct import IMU_NOISE
+        from .engine import live_calibration_command
+        from .logsession import camera_extrinsics
+        from .stream import LiveCalibration
+
+        live, cameras, imu = cfg["live"], cfg["cameras"], cfg["imu"]
+        record = directory / f"d455_live_{stamp}.bin"
+        seed = camera_extrinsics(live, imu, cameras[0]) if cfg["seed_factory"] else None
+        try:
+            program, args = live_calibration_command(
+                cfg["binary"],
+                record,
+                output,
+                report,
+                cfg["cam_mode"],
+                cfg["budget"],
+                cfg["threads"],
+                noise=IMU_NOISE,
+                seed=seed,
+                stop_when_ready=cfg["stop_when_ready"],
+                features=cfg["features"],
+            )
+            self.live_calibration = LiveCalibration().start(
+                [program] + args, live, cameras
+            )
+        except Exception as error:
+            self.live_calibration = None
+            self._calibration_done(False, str(error))
+            self.notify(str(error), True)
+            return
+        self.calibration_page.set_session(str(record))
+        self.log("\n[live calibration] " + shlex.join([program] + args) + "\n")
+        self.calibration_page.append_log("$ " + shlex.join([Path(program).name] + args))
+        self._set_stage("SETTLE", "Live: hold the camera still")
+        self.live_calibration_timer.start(100)
+
+    def _poll_live_calibration(self):
+        from .stream import LiveCalibration
+
+        run = self.live_calibration
+        if run is None:
+            self.live_calibration_timer.stop()
+            return
+        text = "".join(run.poll_lines())
+        if text:
+            self.log(text)
+            self.calibration_page.append_log(
+                "\n".join(l for l in text.splitlines() if not l.startswith("[live] t="))
+            )
+            for line in text.splitlines():
+                status = LiveCalibration.parse_status(line)
+                if status is not None:
+                    self.calibration_page.live_status(status)
+                    state = {"SOLVE_REFINE": "SOLVE", "THERMAL_HOLD": "COLLECT"}.get(
+                        status["state"], status["state"]
+                    )
+                    if state != self.stage:
+                        self._set_stage(state)
+            state = stage_from_log(text)
+            if state:
+                self._set_stage(state)
+        if run.running:
+            return
+        self.live_calibration_timer.stop()
+        code = run.wait(5)
+        self.log("".join(run.poll_lines()))
+        if run.error:
+            self.notify(run.error, True)
+        if run.stream_stats and run.stream_stats.get("dropped_frames"):
+            self.log(
+                f"[live calibration] {run.stream_stats['dropped_frames']} frames dropped "
+                "while the engine was behind\n"
+            )
+        self.live_calibration = None
+        self._solver_finished(code if code is not None else -1, QProcess.NormalExit)
+
+    def finish_live_calibration(self):
+        if self.live_calibration is not None:
+            self.live_calibration.finish()
+            self._set_stage("SOLVE", "Solving the live session")
+
     def _launch_solver(self, cfg, source, output, report, voxl=False, cam_pipe=""):
         try:
             program, args = calibration_command(
@@ -1973,10 +2113,25 @@ class StudioWindow(QMainWindow):
         self.calibration_page.append_log("$ " + shlex.join([Path(program).name] + args))
         self.solver.start(program, args)
 
+    def _can_record(self):
+        """ROS sources record a session; D455 (direct) records a bag once calibrated."""
+        if self.source is None:
+            return False
+        if self.source_settings.is_ros:
+            return True
+        live = self.live_log
+        ready = live is not None and live.ready and bool(live.imus)
+        self.capture_button.setToolTip(
+            "Record a ROS 2 bag (RGB, IMU, factory calibration) to calibrate from"
+            if ready
+            else "Waiting for the D455 calibration and IMU"
+        )
+        return ready
+
     def _calibration_done(self, ok, text):
         self.job_active = False
         self.calibration_page.finished(ok, text)
-        self.capture_button.setEnabled(self.source is not None)
+        self.capture_button.setEnabled(self._can_record())
         if not ok:
             self._set_stage("ABORT", text)
 
@@ -1999,6 +2154,9 @@ class StudioWindow(QMainWindow):
             return
         self._cancelled = True
         self.calibration_page.cancelling()
+        if self.live_calibration is not None:
+            self.live_calibration.cancel()  # the poll reports the cancellation
+            return
         worker = getattr(self, "_convert_worker", None)
         if worker is not None and worker.isRunning():
             worker.requestInterruption()
@@ -2022,7 +2180,8 @@ class StudioWindow(QMainWindow):
             self.notify(self.solver.errorString(), True)
 
     def _solver_finished(self, code, status):
-        self._read_process(self.solver, "solver")
+        if self.solver.isOpen():  # a live session never starts this QProcess
+            self._read_process(self.solver, "solver")
         if self.closing:
             self.job_active = False
             return
@@ -2062,6 +2221,18 @@ class StudioWindow(QMainWindow):
             return
         if self.source is None or self.job_active:
             return
+        if not self.source_settings.is_ros:
+            from .d455_direct import default_recording_path
+
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Record the D455 to a ROS 2 bag folder",
+                str(default_recording_path()),
+                "ROS 2 bag folder (*)",
+            )
+            if path:
+                self.start_bag_recording(path)
+            return
         folder = Path(self.calibration_page.output_dir.text()).expanduser()
         default = folder / (
             "capture_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".bin"
@@ -2077,6 +2248,9 @@ class StudioWindow(QMainWindow):
 
     def start_capture(self, path):
         if self.source is None or self.capture_active or self.job_active:
+            return
+        if not self.source_settings.is_ros:  # D455 (direct) records bags instead
+            self.start_bag_recording(path)
             return
         try:
             program, args = capture_command(
@@ -2096,8 +2270,70 @@ class StudioWindow(QMainWindow):
         self.log("\n[capture] " + shlex.join([program] + args) + "\n")
         self.recorder.start(program, args)
 
+    def start_bag_recording(self, path):
+        """D455 (direct): write the live streams to a ROS 2 bag at ``path``."""
+        if self.source is None or self.capture_active or self.job_active:
+            return
+        try:
+            self.source.start_recording(path)
+        except Exception as error:
+            self.notify(f"Could not start recording: {error}", True)
+            return
+        self.record_path = str(Path(path).expanduser())
+        self.capture_active = True
+        self.capture_button.setText("Stop recording")
+        self.capture_button.setIcon(icon("stop", AMBER))
+        self.connect_button.setEnabled(False)
+        self.calibration_page.run_button.setEnabled(False)  # no solve while recording
+        self.open_button.setEnabled(False)
+        self.log(f"\n[record] D455 -> {self.record_path}\n")
+
+    def _stop_bag_recording(self):
+        source = self.source
+        try:
+            summary = source.stop_recording() if source is not None else None
+        except Exception as error:
+            summary = None
+            self.notify(f"Recording failed: {error}", True)
+        self._capture_reset()
+        if summary:
+            self._bag_recorded(summary)
+
+    def _recording_ended(self, worker, summary):
+        """The source ended the recording itself (write failure or shutdown)."""
+        if self.source is not worker and self.source is not None:
+            return
+        if self.capture_active and not self.source_settings.is_ros:
+            self._capture_reset()
+            self._bag_recorded(summary)
+
+    def _bag_recorded(self, summary):
+        self.log("[record] " + json.dumps(summary, indent=2) + "\n")
+        if summary.get("failed"):
+            self.notify(
+                f"Recording to {summary.get('path')} failed: {summary['failed']}. "
+                "What was written is kept but is incomplete.",
+                True,
+            )
+            return
+        if self.closing:
+            return
+        imu = summary.get("imu_rate_hz", 0.0)
+        text = (
+            f"Recorded {summary['duration_s']:.1f} s to {summary['path']}"
+            f" (IMU {imu:.0f} Hz)."
+        )
+        if self.vio_page.run is not None:
+            self.notify(text + " Open it to calibrate once live VIO stops.")
+            return
+        self.notify(text + " Opening it for calibration…")
+        self.open_path(summary["path"], ask=False)  # every channel was chosen by this recording
+
     def stop_capture(self):
         if not self.capture_active or self.capture_finishing:
+            return
+        if not self.source_settings.is_ros:
+            self._stop_bag_recording()
             return
         self.capture_finishing = True
         self.capture_button.setText("Finishing recording…")
@@ -2374,6 +2610,7 @@ class StudioWindow(QMainWindow):
         if (
             self.solver.state() != QProcess.NotRunning
             or self.recorder.state() != QProcess.NotRunning
+            or self.live_calibration is not None
         ):
             return
         if self.source is not None and self.source.isRunning():
