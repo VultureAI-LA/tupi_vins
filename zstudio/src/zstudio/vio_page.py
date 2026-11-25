@@ -918,8 +918,13 @@ class VioPage(QWidget):
             )
             return
         try:
+            from .presets import calibrated_cameras_problem
             from .vioconfig import generate
 
+            template_cameras = self.template_cameras.isChecked()
+            mismatch = calibrated_cameras_problem(self.template.currentText(), cameras) if template_cameras else None
+            if mismatch:  # another camera's calibration would be wrong for these: use their own
+                template_cameras = False
             self.run_dir = self._new_run_dir()
             path, notes = generate(
                 self.log,
@@ -927,8 +932,11 @@ class VioPage(QWidget):
                 imu,
                 self.run_dir / "config",
                 template=self.template.currentText() or None,
-                template_cameras=self.template_cameras.isChecked(),
+                template_cameras=template_cameras,
             )
+            if mismatch:
+                notes = [f"{mismatch}: the selected cameras keep their own calibration"] + list(notes)
+                self.notify.emit(f"{mismatch}; the selected cameras keep their own calibration.", False)
         except Exception as error:
             self.notify.emit(
                 f"Could not generate the OpenVINS configuration: {error}", True

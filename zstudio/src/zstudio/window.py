@@ -1973,6 +1973,7 @@ class StudioWindow(QMainWindow):
             return
         # The calibrator profile travels with the results: the session replays under it.
         from . import calibprofile
+        from .presets import camera_identity
 
         source_text = {
             "live": "live D455",
@@ -1993,6 +1994,7 @@ class StudioWindow(QMainWindow):
             "source": source_text,
             "base": self._preset_base(cfg),
             "topics": [c.name if str(c.name).startswith("/") else None for c in cameras],
+            "cameras": [camera_identity(c) for c in cameras],
             "imu": getattr(cfg.get("imu"), "name", None),
         }
         self.calibration_page.remember()

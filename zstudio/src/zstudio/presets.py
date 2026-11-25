@@ -223,8 +223,46 @@ def _camera_chain(path, base_chain, values, topics, header):
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def preset_from_calibration(report, name, base, report_path="", topics=(), imu_topic=None, source=""):
-    """Create preset ``name`` from ``base`` with the calibration in ``report``; its directory."""
+def camera_identity(cam):
+    """Which physical camera a stream is, the same live and in a recorded bag.
+
+    A D455's cameras are "color", "infra1" and "infra2" whether they arrive from the
+    bridge (stream 0/1/2) or a realsense-ros bag (topics .../color/..., .../infra1/...);
+    any other camera is its name.
+    """
+    stream = getattr(cam, "stream", None)
+    if getattr(cam, "sensor", "") in ("ov9282", "ov9782") and stream in (0, 1, 2):
+        return ("infra1", "infra2", "color")[stream]
+    name = str(getattr(cam, "name", cam))
+    lower = name.lower()
+    for key in ("infra1", "infra2", "color"):
+        if key in lower:
+            return key
+    return {"rgb": "color", "left ir": "infra1", "right ir": "infra2"}.get(lower, name)
+
+
+def calibrated_cameras_problem(name, cameras):
+    """Why preset ``name``'s camera calibration does not fit ``cameras`` (None if it does).
+
+    A preset made from a calibration records the cameras it was solved for; its intrinsics
+    and camera-IMU transforms belong to those cameras only (the D455's RGB and left IR sit
+    centimetres apart). Presets without that record are not judged.
+    """
+    info = calibration_info(name) if name else None
+    calibrated = (info or {}).get("calibrated_cameras")
+    if not calibrated:
+        return None
+    chosen = [camera_identity(c) for c in cameras]
+    if chosen == list(calibrated)[: len(chosen)]:
+        return None
+    return f"{name} was calibrated on {', '.join(calibrated)}, not {', '.join(chosen)}"
+
+
+def preset_from_calibration(report, name, base, report_path="", topics=(), imu_topic=None, source="", cameras=()):
+    """Create preset ``name`` from ``base`` with the calibration in ``report``; its directory.
+
+    ``cameras``: the calibrated cameras' identities (``camera_identity``), in order.
+    """
     values = calibrated_values(report)
     problem = name_problem(name)
     if problem:
@@ -297,6 +335,8 @@ def preset_from_calibration(report, name, base, report_path="", topics=(), imu_t
             "imu_chain": imu_note,
             "cameras": n,
         }
+        if cameras:
+            info["calibrated_cameras"] = list(cameras)
         (staging / PROVENANCE).write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
         staging.rename(out)
     except Exception:

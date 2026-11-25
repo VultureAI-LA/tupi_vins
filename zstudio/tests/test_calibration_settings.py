@@ -476,3 +476,28 @@ class Presets(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_a_preset_s_camera_calibration_only_fits_its_own_cameras(self):
+        """A D455 RGB calibration must not be given to its left IR (centimetres apart)."""
+        from types import SimpleNamespace
+
+        from zstudio import presets
+
+        live = lambda stream, name: SimpleNamespace(stream=stream, sensor=("ov9282", "ov9282", "ov9782")[stream], name=name)
+        bag = lambda topic: SimpleNamespace(name=topic, sensor="")
+        self.assertEqual(
+            [presets.camera_identity(c) for c in (live(0, "Left IR"), live(1, "Right IR"), live(2, "RGB"))],
+            ["infra1", "infra2", "color"],
+        )
+        self.assertEqual(presets.camera_identity(bag("/camera/camera/color/image_raw")), "color")
+        self.assertEqual(presets.camera_identity(bag("/camera/camera/infra1/image_rect_raw")), "infra1")
+        self.assertEqual(presets.camera_identity(bag("tracking")), "tracking")
+
+        presets.preset_from_calibration(calibration_report(), "d455_rgb", "d455", source="live D455", cameras=["color"])
+        self.assertEqual(presets.calibration_info("d455_rgb")["calibrated_cameras"], ["color"])
+        self.assertIsNone(presets.calibrated_cameras_problem("d455_rgb", [live(2, "RGB")]))
+        self.assertIsNone(presets.calibrated_cameras_problem("d455_rgb", [bag("/camera/camera/color/image_raw")]))
+        problem = presets.calibrated_cameras_problem("d455_rgb", [live(0, "Left IR")])
+        self.assertIn("calibrated on color, not infra1", problem)
+        presets.preset_from_calibration(calibration_report(), "d455_older", "d455")  # before cameras were recorded
+        self.assertIsNone(presets.calibrated_cameras_problem("d455_older", [live(0, "Left IR")]))
