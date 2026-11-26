@@ -17,7 +17,10 @@
 #        OV_MODAL_FLOW_SEARCH_PATHS entries (CMake, or environment with ':'),
 #        <repo>/third_party|thirdparty|external/libmodal-flow,
 #        <repo>/../libmodal-flow (a sibling in the workspace, e.g. colcon src/),
-#        ~/libmodal-flow and ~/*/libmodal-flow (newest valid version wins).
+#        ~/libmodal-flow and ~/*/libmodal-flow (newest valid version wins;
+#        hidden directories and, on macOS, the private Desktop, Documents,
+#        Downloads, Library, Movies, Music and Pictures are not looked into:
+#        name a tree there in OV_MODAL_FLOW_SEARCH_PATHS).
 #      It is used when CMake >= 3.16 and OpenCL >= 2.0 headers and the ICD
 #      loader are found; otherwise the configure log says what is missing.
 #
@@ -107,7 +110,19 @@ function(_ov_modal_flow_discover out_tree out_notes)
     list(APPEND ordered "${_OV_MODAL_FLOW_REPO}/../libmodal-flow")
     set(home)
     if (NOT "$ENV{HOME}" STREQUAL "" AND IS_DIRECTORY "$ENV{HOME}")
-        file(GLOB home LIST_DIRECTORIES true "$ENV{HOME}/*/libmodal-flow")
+        # ~/<dir>/libmodal-flow by name: globbing "~/*/libmodal-flow" lists every home
+        # directory, and listing a private one on macOS waits for the user to allow it,
+        # so an unattended configure hung there.
+        file(GLOB children LIST_DIRECTORIES true RELATIVE "$ENV{HOME}" "$ENV{HOME}/*")
+        foreach (child ${children})
+            if (child MATCHES "^[.]" OR (CMAKE_HOST_APPLE AND
+                    child MATCHES "^(Desktop|Documents|Downloads|Library|Movies|Music|Pictures)$"))
+                continue()
+            endif ()
+            if (IS_DIRECTORY "$ENV{HOME}/${child}/libmodal-flow")
+                list(APPEND home "$ENV{HOME}/${child}/libmodal-flow")
+            endif ()
+        endforeach ()
         list(INSERT home 0 "$ENV{HOME}/libmodal-flow")
     endif ()
     set(notes)

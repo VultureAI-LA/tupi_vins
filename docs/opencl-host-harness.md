@@ -25,7 +25,11 @@ What is used, in order:
    `OV_MODAL_FLOW_SEARCH_PATHS` (CMake list, or environment with `:`),
    `<repo>/third_party|thirdparty|external/libmodal-flow`, `<repo>/../libmodal-flow`
    (a sibling in the workspace, e.g. next to `open_vins` in a colcon `src/`), then
-   `~/libmodal-flow` and `~/*/libmodal-flow` (the newest valid version wins).
+   `~/libmodal-flow` and `~/*/libmodal-flow` (the newest valid version wins). Hidden
+   directories are not looked into, nor on macOS the private Desktop, Documents,
+   Downloads, Library, Movies, Music and Pictures (reading them asks the user for
+   permission, which would hold up an unattended build): put a tree kept there in
+   `OV_MODAL_FLOW_SEARCH_PATHS`.
    It is used when CMake ≥ 3.16 and OpenCL ≥ 2.0 headers and loader are found;
    otherwise the build continues with the CPU trackers and says what is missing.
 
