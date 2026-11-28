@@ -61,6 +61,14 @@ zupt_chi2_multipler: 1.0
 zupt_max_velocity: 0.1
 zupt_noise_multiplier: 1
 zupt_max_disparity: 1.0
+# D455 (stability): half a second of IMU at noise level (rate std <= 0.02 rad/s, specific
+# force std <= 0.1 m/s^2) holds the camera still like the disparity test does, whatever the
+# velocity estimate. On a recording that rests 70 s facing a blank, dark ceiling (too dark
+# and blank for the 1 px disparity test), the estimate otherwise ran away to 155 m once the
+# velocity crossed the 0.1 m/s gate; with it, it stays within 0.3 m.
+zupt_still_window: 0.5
+zupt_still_max_gyro_std: 0.02
+zupt_still_max_accel_std: 0.1
 zupt_only_at_beginning: false
 prop_window: 0.1
 zupt_prop_window: 0.1

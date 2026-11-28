@@ -111,6 +111,13 @@ struct VioManagerOptions {
   /// Max disparity we will consider to try to do a zupt (i.e. if above this, don't do zupt)
   double zupt_max_disparity = 1.0;
 
+  /// Sustained IMU stillness counts as zero velocity, like a passing disparity test: over this many
+  /// seconds the angular rate and specific force vary by at most the two standard deviations below
+  /// (UpdaterZeroVelocity::set_still_override). 0 disables it.
+  double zupt_still_window = 0.0;
+  double zupt_still_max_gyro_std = 0.02;  ///< [rad/s]
+  double zupt_still_max_accel_std = 0.1;  ///< [m/s^2]
+
   /// If we should only use the zupt at the very beginning static initialization phase
   bool zupt_only_at_beginning = false;
 
@@ -145,6 +152,9 @@ struct VioManagerOptions {
       parser->parse_config("zupt_max_velocity", zupt_max_velocity);
       parser->parse_config("zupt_noise_multiplier", zupt_noise_multiplier);
       parser->parse_config("zupt_max_disparity", zupt_max_disparity);
+      parser->parse_config("zupt_still_window", zupt_still_window, false);
+      parser->parse_config("zupt_still_max_gyro_std", zupt_still_max_gyro_std, false);
+      parser->parse_config("zupt_still_max_accel_std", zupt_still_max_accel_std, false);
       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
       parser->parse_config("prop_window", prop_window);
       parser->parse_config("zupt_prop_window", zupt_prop_window);
@@ -159,6 +169,8 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - zupt_max_velocity: %.2f\n", zupt_max_velocity);
     PRINT_DEBUG("  - zupt_noise_multiplier: %.2f\n", zupt_noise_multiplier);
     PRINT_DEBUG("  - zupt_max_disparity: %.4f\n", zupt_max_disparity);
+    PRINT_DEBUG("  - zupt_still: %.2f s, gyro std %.3f rad/s, accel std %.3f m/s^2\n", zupt_still_window, zupt_still_max_gyro_std,
+                zupt_still_max_accel_std);
     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
     PRINT_DEBUG("  - prop_window: %.2f\n", prop_window);
     PRINT_DEBUG("  - zupt_prop_window: %.2f\n", zupt_prop_window);

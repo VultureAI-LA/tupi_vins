@@ -352,6 +352,10 @@ if (OV_MSCKF_BUILD_TESTS)
     target_link_libraries(test_ekf_update_atomic ov_msckf_lib ${thirdparty_libraries})
     add_test(NAME test_ekf_update_atomic COMMAND test_ekf_update_atomic)
 
+    add_executable(test_zupt_sustained_still src/test_zupt_sustained_still.cpp)
+    target_link_libraries(test_zupt_sustained_still ov_msckf_lib ${thirdparty_libraries})
+    add_test(NAME test_zupt_sustained_still COMMAND test_zupt_sustained_still)
+
     add_executable(test_ekf_archived_snapshot src/test_ekf_archived_snapshot.cpp)
     target_compile_definitions(test_ekf_archived_snapshot PRIVATE
       TEST_EKF_SNAPSHOT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/testdata/ekf_update_183x86.bin")

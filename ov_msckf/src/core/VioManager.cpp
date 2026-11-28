@@ -331,6 +331,7 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
     updaterZUPT = std::make_shared<UpdaterZeroVelocity>(params.zupt_options, params.imu_noises, trackFEATS->get_feature_database(),
                                                         propagator, params.gravity_mag, params.zupt_max_velocity,
                                                         params.zupt_noise_multiplier, params.zupt_max_disparity, params.zupt_prop_window);
+    updaterZUPT->set_still_override(params.zupt_still_window, params.zupt_still_max_gyro_std, params.zupt_still_max_accel_std);
   }
 }
 
@@ -956,6 +957,7 @@ void VioManager::ensure_simulation_tracker() {
       updaterZUPT = std::make_shared<UpdaterZeroVelocity>(params.zupt_options, params.imu_noises, trackFEATS->get_feature_database(),
                                                           propagator, params.gravity_mag, params.zupt_max_velocity,
                                                           params.zupt_noise_multiplier, params.zupt_max_disparity, params.zupt_prop_window);
+      updaterZUPT->set_still_override(params.zupt_still_window, params.zupt_still_max_gyro_std, params.zupt_still_max_accel_std);
     }
     PRINT_WARNING(RED "[SIM]: casting our tracker to a TrackSIM object!\n" RESET);
   }

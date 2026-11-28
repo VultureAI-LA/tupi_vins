@@ -23,6 +23,7 @@
 #ifndef OV_MSCKF_UPDATER_ZEROVELOCITY_H
 #define OV_MSCKF_UPDATER_ZEROVELOCITY_H
 
+#include <deque>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -83,6 +84,7 @@ public:
 
     // Append it to our vector
     imu_data.emplace_back(message);
+    remember_still(message);
 
     // Sort our imu data (handles any out of order measurements)
     // std::sort(imu_data.begin(), imu_data.end(), [](const IMUDATA i, const IMUDATA j) {
@@ -161,7 +163,27 @@ public:
     int accepted_count = 0;
   };
 
+  /**
+   * @brief Sustained inertial stillness also counts as zero velocity, like a passing disparity test.
+   *
+   * The IMU test looks at one camera interval (~33 ms), which slow constant motion can pass, so it is
+   * gated by the velocity estimate; once that estimate has drifted past the gate, a camera at rest
+   * is never held again, and a dark or blank view fails the disparity test too. Over `window`
+   * seconds, an angular rate and specific force that vary by no more than these standard deviations
+   * are a camera at rest whatever the velocity estimate says. window <= 0 (the default) disables it.
+   */
+  void set_still_override(double window, double max_gyro_std, double max_accel_std) {
+    _still_window = window;
+    _still_max_gyro_std = max_gyro_std;
+    _still_max_accel_std = max_accel_std;
+    still_history.clear();
+  }
+
+  /// Whether the IMU has been still (see set_still_override) over the window ending at `until`.
+  bool sustained_still(double until) const;
+
   struct Snapshot {
+    std::deque<ov_core::ImuData> still_history;
     std::vector<ov_core::ImuData> imu_data;
     std::vector<CameraHistory> camera_history;
     double last_prop_time_offset = 0.0;
@@ -209,6 +231,19 @@ protected:
 
   /// Max disparity (pixels) that we should consider a zupt with
   double _zupt_max_disparity = 1.0;
+
+  /// Sustained-stillness override (set_still_override); recent samples kept for it regardless of
+  /// the propagation window
+  double _still_window = 0.0, _still_max_gyro_std = 0.02, _still_max_accel_std = 0.1;
+  std::deque<ov_core::ImuData> still_history;
+  void remember_still(const ov_core::ImuData &message) {
+    if (_still_window <= 0.0)
+      return;
+    still_history.push_back(message);
+    // a second beyond the window: the frame time it is asked about can lag the newest sample
+    while (!still_history.empty() && still_history.front().timestamp < message.timestamp - _still_window - 1.0)
+      still_history.pop_front();
+  }
 
   /// Time window (seconds) to keep IMU measurements beyond the oldest needed time
   double _prop_window = 0.10;
