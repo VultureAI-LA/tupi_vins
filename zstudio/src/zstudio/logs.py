@@ -249,7 +249,9 @@ class CameraStream:
 def is_log_path(path):
     path = Path(path).expanduser()
     if path.is_dir():
-        return (path / "info.json").is_file() or (path / "metadata.yaml").is_file()
+        from .bagrepair import needs_repair
+
+        return (path / "info.json").is_file() or (path / "metadata.yaml").is_file() or needs_repair(path)
     return (
         path.suffix.lower() in (".bag", ".db3", ".mcap") or path.name == "metadata.yaml"
     )
@@ -257,11 +259,17 @@ def is_log_path(path):
 
 def _bag_root(path):
     path = Path(path).expanduser().resolve()
+    from .bagrepair import needs_repair, repair_bag
+
+    if path.suffix.lower() == ".db3" and needs_repair(path.parent):
+        path = path.parent  # a recording that never closed (repaired below)
     if path.name == "metadata.yaml" or (
         path.suffix.lower() in (".db3", ".mcap")
         and (path.parent / "metadata.yaml").is_file()
     ):
         return path.parent
+    if needs_repair(path):
+        repair_bag(path)  # its metadata.yaml, rebuilt from the database
     return path
 
 

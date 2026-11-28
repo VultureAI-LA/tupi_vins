@@ -456,6 +456,89 @@ class Recording(unittest.TestCase):
         recorder.close()
         self.assertGreater(committed, 100, "nothing was committed while recording")
 
+    def test_a_recording_that_never_closed_opens(self):
+        """No metadata.yaml (the recorder crashed before close): it is rebuilt from the database."""
+        from zstudio.logs import is_log_path, open_log
+
+        summary = self.record()
+        (self.tmp / "d455_bag" / "metadata.yaml").unlink()  # as a crash leaves it
+        self.assertTrue(is_log_path(self.tmp / "d455_bag"))
+        log = open_log(self.tmp / "d455_bag")
+        try:
+            (cam,) = log.cameras
+            (imu,) = log.imus
+            self.assertEqual(cam.name, "/camera/camera/color/image_rect")
+            self.assertGreater(len(cam), 50)
+            self.assertAlmostEqual(1 / np.median(np.diff(imu.times)), 400.0, delta=1.0)
+            self.assertAlmostEqual(imu.times[-1] - imu.times[0], summary["duration_s"], delta=0.5)
+        finally:
+            log.close()
+        self.assertTrue((self.tmp / "d455_bag" / "metadata.yaml").is_file(), "the repair is kept")
+
+    @staticmethod
+    def count_messages(db):
+        import sqlite3
+        from contextlib import closing
+
+        with closing(sqlite3.connect(db)) as con:
+            return con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+    @staticmethod
+    def crash_image(db, bag, rows):
+        """``bag``/: the files a crash leaves while ``db`` has ``rows`` uncommitted messages."""
+        import sqlite3
+
+        con = sqlite3.connect(db, isolation_level=None)
+        try:
+            con.execute("PRAGMA cache_size=1")  # spill to the file, as a long recording does
+            con.execute("BEGIN")
+            topic = con.execute("SELECT MIN(id) FROM topics").fetchone()[0]
+            for k in range(rows):
+                con.execute("INSERT INTO messages (topic_id, timestamp, data) VALUES (?, ?, ?)", (topic, k, bytes(4096)))
+            bag.mkdir()
+            shutil.copy(db, bag / f"{bag.name}.db3")
+            shutil.copy(f"{db}-journal", bag / f"{bag.name}.db3-journal")
+        finally:
+            con.execute("ROLLBACK")
+            con.close()
+
+    def test_a_crash_mid_recording_opens_what_was_committed(self):
+        from zstudio.logs import open_log
+
+        self.record()
+        db = self.tmp / "d455_bag" / "d455_bag.db3"
+        committed = self.count_messages(db)
+        self.crash_image(db, self.tmp / "crashed", rows=200)
+        log = open_log(self.tmp / "crashed")
+        log.close()
+        self.assertEqual(self.count_messages(self.tmp / "crashed" / "crashed.db3"), committed)
+        self.assertIn(f"message_count: {committed}", (self.tmp / "crashed" / "metadata.yaml").read_text())
+
+    def test_an_uncommitted_recording_is_left_untouched(self):
+        """A recording held in one transaction (zstudio before it committed as it went): opening it
+        would roll the whole recording back, so it is refused and its files are not touched."""
+        from unittest import mock
+
+        from zstudio import bagrepair
+        from zstudio.logs import LogError, is_log_path, open_log
+
+        import sqlite3
+        from contextlib import closing
+
+        self.record()
+        db = self.tmp / "d455_bag" / "d455_bag.db3"
+        with closing(sqlite3.connect(db, isolation_level=None)) as con:  # as before its first message
+            con.execute("DELETE FROM messages")
+            con.execute("DELETE FROM metadata")
+            con.execute("VACUUM")
+        bag = self.tmp / "unclosed"
+        self.crash_image(db, bag, rows=300)
+        before = {f.name: f.read_bytes() for f in bag.iterdir()}
+        self.assertTrue(is_log_path(bag))
+        with mock.patch.object(bagrepair, "_KEEP_SMALL", 0), self.assertRaisesRegex(LogError, "left untouched"):
+            open_log(bag)
+        self.assertEqual({f.name: f.read_bytes() for f in bag.iterdir()}, before)
+
     def test_bag_round_trips_through_open_log(self):
         from zstudio.logs import open_log
         from zstudio.logsession import camera_extrinsics
