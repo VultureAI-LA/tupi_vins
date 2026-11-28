@@ -353,7 +353,7 @@ class LiveLogTest(unittest.TestCase):
         log = live_log_from(moving)
         config, notes = generate(log, log.cameras, log.imus[0], tmp / "live", template="d455")
         self.assertIs(ParamFile.load(config).value("init_dyn_use"), False)
-        self.assertTrue(any("hold the camera still" in n for n in notes), notes)
+        self.assertTrue(any("set the camera down" in n for n in notes), notes)
         log.live = False  # the same data, replayed from its start
         config, notes = generate(log, log.cameras, log.imus[0], tmp / "replay", template="d455")
         self.assertIs(ParamFile.load(config).value("init_dyn_use"), True)

@@ -401,7 +401,7 @@ def generate(
     early = imu.data[imu.times <= imu.times[0] + 3.0]
     if getattr(log, "live", False) and est.value("init_dyn_use") is False:
         # A live run starts at Run, not at the log's first seconds: it waits for a still start.
-        notes.append("live: static initialization; hold the camera still for about 2 s, then move it")
+        notes.append("live: static initialization; set the camera down for about 2 s, then move it")
     elif find_rest(early) is None and est.value("init_dyn_use") is False:
         est.set("init_dyn_use", True)
         notes.append(
