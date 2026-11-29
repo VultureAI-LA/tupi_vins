@@ -1,12 +1,10 @@
-# MODALAI - OpenVINS
+# VultureAI — Tupi VINS
 
-[![ROS 1 Workflow](https://github.com/rpng/open_vins/actions/workflows/build_ros1.yml/badge.svg)](https://github.com/rpng/open_vins/actions/workflows/build_ros1.yml)
-[![ROS 2 Workflow](https://github.com/rpng/open_vins/actions/workflows/build_ros2.yml/badge.svg)](https://github.com/rpng/open_vins/actions/workflows/build_ros2.yml)
-[![ROS Free Workflow](https://github.com/rpng/open_vins/actions/workflows/build.yml/badge.svg)](https://github.com/rpng/open_vins/actions/workflows/build.yml)
+[![Host math and calibration](https://github.com/VultureAI-LA/tupi_vins/actions/workflows/host-math.yml/badge.svg)](https://github.com/VultureAI-LA/tupi_vins/actions/workflows/host-math.yml)
 
-Welcome to the OpenVINS project!
-The OpenVINS project houses some core computer vision code along with a state-of-the art filter-based visual-inertial
-estimator. The core filter is an [Extended Kalman filter](https://en.wikipedia.org/wiki/Extended_Kalman_filter) which
+Tupi VINS is [VultureAI](https://github.com/VultureAI-LA)'s visual-inertial navigation system.
+It is built on [OpenVINS](https://github.com/rpng/open_vins), which houses core computer vision code along with a
+state-of-the-art filter-based visual-inertial estimator. The core filter is an [Extended Kalman filter](https://en.wikipedia.org/wiki/Extended_Kalman_filter) which
 fuses inertial information with sparse visual feature tracks. These visual feature tracks are fused leveraging
 the [Multi-State Constraint Kalman Filter (MSCKF)](https://ieeexplore.ieee.org/document/4209642) sliding window
 formulation which allows for 3D features to update the state estimate without directly estimating the feature states in
@@ -14,12 +12,13 @@ the filter. Inspired by graph-based optimization systems, the included filter ha
 covariance management with a proper type-based state system. Please take a look at the feature list below for full
 details on what the system supports.
 
-* Github project page - https://github.com/rpng/open_vins
-* Documentation - https://docs.openvins.com/
+* Project page - https://github.com/VultureAI-LA/tupi_vins
+* Upstream OpenVINS - https://github.com/rpng/open_vins
+* OpenVINS documentation - https://docs.openvins.com/
 * Getting started guide - https://docs.openvins.com/getting-started.html
 * Publication reference - https://pgeneva.com/downloads/papers/Geneva2020ICRA.pdf
 
-## News / Events
+## OpenVINS News / Events
 
 * **May 11, 2023** - Inertial intrinsic support released as part of v2.7 along with a few bug fixes and improvements to stereo KLT tracking. Please check out the [release page](https://github.com/rpng/open_vins/releases/tag/v2.7) for details.
 * **April 15, 2023** - Minor update to v2.6.3 to support incremental feature triangulation of active features for downstream applications, faster zero-velocity update, small bug fixes, some example realsense configurations, and cached fast state prediction. Please check out the [release page](https://github.com/rpng/open_vins/releases/tag/v2.6.3) for details.
@@ -94,10 +93,10 @@ details on what the system supports.
 * Out of the box evaluation on EuRocMav, TUM-VI, UZH-FPV, KAIST Urban and other VIO datasets
 * Extensive evaluation suite (ATE, RPE, NEES, RMSE, etc..)
 
-## Extensions by Joao Leonardo Silva Cotta and ModalAI
+## VultureAI Extensions
 
-This repository extends [OpenVINS](https://github.com/rpng/open_vins) with work by
-**Joao Leonardo Silva Cotta, PhD** at [ModalAI](https://www.modalai.com/), from May 2025 (`159cd51`) onward.
+Tupi VINS extends [OpenVINS](https://github.com/rpng/open_vins) with VultureAI's work by
+**Joao Leonardo Silva Cotta, PhD**, from May 2025 (`159cd51`) onward.
 The extensions target estimators that run on real vehicles: unsynchronized multi-camera rigs, rolling-shutter sensors, imperfect calibration and limited compute.
 Throughout, the filter stays consistent and every change is testable.
 The OpenCL tracker was developed together with Kyle T.
@@ -282,7 +281,7 @@ zstudio                                   # or: zstudio --open /path/log0005
   `ON` requires it, `OFF` skips it; `OV_MODAL_FLOW_SOURCE_DIR` names a
   specific source tree.
 
-## Codebase Extensions
+## OpenVINS Codebase Extensions
 
 * **[ov_plane](https://github.com/rpng/ov_plane)** - A real-time monocular visual-inertial odometry (VIO) system which leverages
   environmental planes. At the core it presents an efficient robust monocular-based plane detection algorithm which does
@@ -315,7 +314,7 @@ zstudio                                   # or: zstudio --open /path/log0005
   closure detection to improve frequency.
 
 
-## Demo Videos
+## OpenVINS Demo Videos
 
 <a href="http://www.youtube.com/watch?v=KCX51GvYGss">
    <img src="https://raw.githubusercontent.com/rpng/open_vins/master/docs/youtube/KCX51GvYGss.jpg" width="120" height="90" />
@@ -351,10 +350,8 @@ zstudio                                   # or: zstudio --open /path/log0005
 
 ## Credit / Licensing
 
-This code was written by the [Robot Perception and Navigation Group (RPNG)](https://sites.udel.edu/robot/) at the
-University of Delaware. If you have any issues with the code please open an issue on our github page with relevant
-implementation details and references. For researchers that have leveraged or compared to this work, please cite the
-following:
+The OpenVINS core was written by the [Robot Perception and Navigation Group (RPNG)](https://sites.udel.edu/robot/) at the
+University of Delaware. For researchers that have leveraged or compared to this work, please cite the following:
 
 ```txt
 @Conference{Geneva2020ICRA,
@@ -367,9 +364,10 @@ following:
 }
 ```
 
-The extensions described in
-[Extensions by Joao Leonardo Silva Cotta and ModalAI](#extensions-by-joao-leonardo-silva-cotta-and-modalai) — the
-estimator work, ov_zcalib and zstudio — are by **Joao Leonardo Silva Cotta, PhD**, developed at [ModalAI](https://www.modalai.com/).
+Tupi VINS is maintained by [VultureAI](https://github.com/VultureAI-LA); please report issues on
+[its issue tracker](https://github.com/VultureAI-LA/tupi_vins/issues) with the relevant implementation details.
+The extensions described in [VultureAI Extensions](#vultureai-extensions) — the estimator work, ov_zcalib and
+zstudio — are by **Joao Leonardo Silva Cotta, PhD**; their development began at ModalAI in May 2025.
 With thanks to Alex K., Donald H., Reginald W., James S. and Kyle T.
 
 The codebase and documentation is licensed under the [GNU General Public License v3 (GPL-3)](https://www.gnu.org/licenses/gpl-3.0.txt).
