@@ -1,5 +1,9 @@
 # VultureAI — Tupi VINS
 
+> *Flip the script, the grasshopper time has come and I crossed the rubicon to defend freedom of thought and privacy. Do the evolution!*
+>
+> — VultureAI
+
 [![Host math and calibration](https://github.com/VultureAI-LA/tupi_vins/actions/workflows/host-math.yml/badge.svg)](https://github.com/VultureAI-LA/tupi_vins/actions/workflows/host-math.yml)
 
 Tupi VINS is [VultureAI](https://github.com/VultureAI-LA)'s visual-inertial navigation system.
@@ -113,7 +117,7 @@ Each item below cites its commits.
 * **A hardened filter core.**
   Propagation and updates are atomic with rollback, inputs are validated instead of exiting the process, process noise is continuous-time, and numerics stay IEEE-safe under `-ffast-math`.
 * **Targetless self-calibration** with [ov_zcalib](ov_zcalib/README.md), and **[zstudio](zstudio/README.md)**, a complete inspection tool for VINS.
-* **GPU feature tracking** (TrackOCL). It builds wherever libmodal-flow is available, including on desktop OpenCL through an in-tree harness.
+* **GPU feature tracking on any OpenCL device.** [LibreTrackCL](#feature-tracking-libretrackcl-open-source-opencl), VultureAI's open-source tracker, runs on any OpenCL 1.2 GPU with no vendor library, starts each track from a gyro prediction and checks it forward and backward. TrackOCL runs wherever libmodal-flow is available.
 * **Reproducible validation.** Host CI runs about 116 regression tests on every pull request, plus extended VINS and calibration cases.
 
 ### Initialization (ov_init)
@@ -202,10 +206,79 @@ Each item below cites its commits.
   The simulator models per-camera phase offsets, time offsets and readouts.
   ROS-free RMSE/NEES harnesses, and observation replay through the same ingest path as images.
 
+### Feature tracking: LibreTrackCL (open-source OpenCL)
+
+LibreTrackCL is VultureAI's open-source GPU feature tracker (`0835f81`, `dbb758e`, `7eb0498`, `9f7fb03`, `03ac85c`).
+It runs pyramidal Lucas-Kanade on any OpenCL 1.2 device: Apple GPUs, Qualcomm Adreno (VOXL), Intel, NVIDIA, AMD, or a CPU through PoCL.
+
+**Where it came from.** The GPU tracker this codebase inherited, TrackOCL, runs only on libmodal-flow, a vendor library that ships for VOXL.
+LibreTrackCL (*libre*: free and open, in the spirit of VultureAI's motto) removes that dependency.
+It builds on any OpenCL device with nothing extra to install, because its kernels are compiled from source when the tracker starts.
+The aim was to match OpenCV's KLT point for point, then do better where OpenCV fails.
+Its iteration is `cv::calcOpticalFlowPyrLK`'s, and its work is laid out like OpenCV's own OpenCL kernel (`pyrlk.cl`).
+Unlike OpenCV's OpenCL path, every sub-pixel sample is an exact float bilinear interpolation, never the texture unit's fixed-point filtering, so a track converges to the same position on every device.
+
+**How a frame flows through it.** LibreTrackCL takes over only TrackKLT's image work; detection, RANSAC and the feature database remain TrackKLT's own.
+
+1. TrackKLT equalizes the image (`histogram_method`), as before.
+2. **Pyramid** (on the device): the frame's image pyramid is built and kept on the device.
+3. **Gyro prediction**: each track's start is moved by the rotation the gyroscope measured since the last frame, through the current camera–IMU rotation and, once the filter is initialized, its gyro bias. Fast turns then stay within the pyramid's reach.
+4. **Lucas-Kanade** (on the device): every point, through every pyramid level down to `libretrackcl_finest_level`, plus the backward pass, in one dispatch.
+5. **Forward-backward check** (on the device): each track is followed back from where it landed and must return within `libretrackcl_max_fb_error` pixels. This drops wrong tracks that OpenCV reports as found.
+6. Back in TrackKLT: RANSAC, new FAST features on the full-resolution image, and the feature database.
+
+With `libretrackcl_photometric: true`, a window also solves for a gain and a bias where its brightness changed significantly, for input that is not histogram-equalized.
+
+**Results** on an Apple A18 Pro against OpenCV 5.1 (synthetic images with exact ground truth; details in [docs/libretrackcl.md](docs/libretrackcl.md)):
+
+| Case | LibreTrackCL | OpenCV |
+|---|---|---|
+| Sub-pixel shift, median error | 0.0105 px | 0.0108 px |
+| 43 px shift, wrong tracks reported as found | 8 | 89 |
+| Exposure change (gain 1.35, +18 levels), with gain/bias | 180 correct, 0 wrong | 0 correct, 54 wrong |
+
+Under a 200 px camera rotation with a 3-level pyramid, gyro prediction keeps all 123 tracks; without it, none survive.
+On macOS, OpenCL runs over Metal at about 1–2 ms per submission, so there the CPU tracker is faster; the GPU path is for platforms whose CPU is the bottleneck.
+
+**Selecting it.**
+
+```yaml
+use_gpu: true
+gpu_tracker: auto                  # auto, libretrackcl or modal_flow
+libretrackcl_gyro_prediction: true # false: tracks start from their last position, as in TrackKLT
+libretrackcl_max_fb_error: 2.0     # px, the RANSAC threshold that follows; 0 disables the check
+libretrackcl_finest_level: 1       # 0 tracks at full resolution, like TrackKLT
+libretrackcl_photometric: false    # true for input without histogram equalization
+```
+
+With `use_gpu: true`, the estimator takes the first of:
+
+1. TrackOCL, when the build has libmodal-flow and `gpu_tracker` is not `libretrackcl`;
+2. LibreTrackCL, when the build has OpenCL, `gpu_tracker` is not `modal_flow`, and a device builds the kernels;
+3. TrackKLT, with a warning.
+
+`$LIBRETRACKCL_DEVICE` picks a device by a substring of its name; by default the first GPU is used.
+If the device fails during a run, tracking continues on the CPU.
+With gyro prediction off, the tracker is not fed the gyro at all.
+In zstudio, the VIO page's **Tracker** choice offers LibreTrackCL, with a **Predict tracks from the gyro** checkbox.
+
+**Building it.** `OV_LIBRETRACKCL` (CMake cache or environment variable) selects it:
+
+| Value | Effect |
+|---|---|
+| `AUTO` (default) | built whenever OpenCL headers and an ICD loader are found |
+| `ON` | the configure step fails without them |
+| `OFF` | never built |
+
+macOS ships OpenCL; on Debian/Ubuntu, install `opencl-headers` and `ocl-icd-opencl-dev`, plus a GPU driver or PoCL.
+It extends TrackKLT, so a `DISABLE_TRACK_KLT` build has none.
+`ov_msckf_replay --capabilities` lists `"libretrackcl"` and the device when one builds the kernels.
+With `OV_CORE_BUILD_TESTS=ON`, `test_libretrackcl` (the library against ground truth and OpenCV) and `test_track_librecl` (gyro prediction end to end) are built; both skip when there is no device.
+
 ### Feature tracking: OpenCL tracker (TrackOCL)
 
-* **TrackOCL** — a GPU KLT tracker on libmodal-flow, enabled with `use_gpu: true`.
-  Without libmodal-flow, `use_gpu` falls back to TrackKLT. `DISABLE_TRACK_KLT` (`71f7c00`) removes the OpenCV video dependency.
+* **TrackOCL** — a GPU KLT tracker on libmodal-flow, enabled with `use_gpu: true` (`gpu_tracker: auto` or `modal_flow`).
+  Without libmodal-flow, `use_gpu` selects LibreTrackCL, or TrackKLT when no OpenCL device works. `DISABLE_TRACK_KLT` (`71f7c00`) removes the OpenCV video dependency.
 * **Per-camera masks** (`d165fb8`). Masks apply through detection, temporal tracking and stereo. This fixes the right camera previously using the left camera's mask.
 * **Builds anywhere.** TrackOCL builds automatically whenever libmodal-flow is available: as an installed library (VOXL), or from its source tree through an in-tree host harness, on any architecture and any OpenCL ≥ 2.0 platform. Set `OV_MODAL_FLOW=AUTO|ON|OFF`; see [docs/opencl-host-harness.md](docs/opencl-host-harness.md).
 * **Stereo front end** (`e1fa8f2`, `649a990`, `f20e3ca`, `cd8e5dc`, `a208801`, `739f5fc`):
@@ -228,7 +301,14 @@ Each item below cites its commits.
 | Key | Default | Notes |
 |---|---|---|
 | `prop_window`, `zupt_prop_window` | 0.10 | required |
-| `use_gpu` | false | required; selects TrackOCL |
+| `use_gpu` | false | required; selects a GPU tracker (see `gpu_tracker`) |
+| `gpu_tracker` | auto | `auto` (TrackOCL if built, else LibreTrackCL), `libretrackcl` or `modal_flow` |
+| `libretrackcl_gyro_prediction` | true | LibreTrackCL starts tracks from the gyro-predicted position |
+| `libretrackcl_max_fb_error` | 2.0 (px) | LibreTrackCL forward-backward check; 0 disables it |
+| `libretrackcl_finest_level` | 1 | finest pyramid level tracked; 0 is full resolution |
+| `libretrackcl_photometric` | false | per-window gain and bias, for input without histogram equalization |
+| `zupt_still_window`, `zupt_still_max_gyro_std`, `zupt_still_max_accel_std` | 0 (off), 0.02, 0.1 | sustained IMU stillness counts as zero velocity (on in the d455 preset) |
+| `init_static_max_gyro_std` | −1 (off) | a static start must also be still for the gyroscope (0.02 in the d455 preset) |
 | `async_ring_size`, `async_guard`, `async_stale_factor` | 16, 0.002, 1.5 | asynchronous ingest |
 | `epoch_mode` | on for unsynchronized multi-camera rigs | stochastic exposure ownership |
 | `max_epoch_clones` | 64 | epoch window bound (sized from `camN_fps`) |
@@ -280,6 +360,22 @@ zstudio                                   # or: zstudio --open /path/log0005
 * **OpenCL / libmodal-flow** — `OV_MODAL_FLOW=AUTO` (default) detects it,
   `ON` requires it, `OFF` skips it; `OV_MODAL_FLOW_SOURCE_DIR` names a
   specific source tree.
+
+**Build options** (CMake cache entries, `-DNAME=VALUE`):
+
+| Option | Default | Effect |
+|---|---|---|
+| `ENABLE_ROS` | ON | build the ROS 1 / ROS 2 nodes when ROS is found |
+| `OV_BUILD_CALIB` | OFF | build ov_zcalib, the targetless calibrator |
+| `OV_BUILD_ZSTUDIO` | OFF | build and install zstudio |
+| `ZSTUDIO_STANDALONE` | OFF | install zstudio without a ROS build system |
+| `ZSTUDIO_INSTALL_PYTHON_DEPS` | ON | pip-install zstudio's missing Python requirements at install time |
+| `OV_LIBRETRACKCL` | AUTO | the LibreTrackCL OpenCL tracker: `AUTO`, `ON` or `OFF` (see [LibreTrackCL](#feature-tracking-libretrackcl-open-source-opencl)) |
+| `OV_MODAL_FLOW` | AUTO | TrackOCL on libmodal-flow: `AUTO`, `ON` or `OFF` |
+| `DISABLE_TRACK_KLT` | OFF | drop TrackKLT (and with it LibreTrackCL) and OpenCV's video module |
+| `BUILD_OV_EVAL` | OFF | build the ov_eval evaluation tools |
+| `OV_CORE_BUILD_TESTS`, `OV_INIT_BUILD_TESTS`, `OV_MSCKF_BUILD_TESTS` | OFF | unit and regression tests (`ctest`) |
+| `OV_ZCALIB_BUILD_TESTS` | ON | ov_zcalib's tests |
 
 ## OpenVINS Codebase Extensions
 
