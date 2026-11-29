@@ -305,6 +305,8 @@ if (OV_MSCKF_BUILD_TESTS)
     target_link_libraries(test_sampled_endpoint_output ov_msckf_lib ${thirdparty_libraries})
     if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(test_sampled_endpoint_output PRIVATE -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc)
+    endif()
+    if (UNIX AND NOT APPLE) # GNU ld: the glibc allocation hooks (the test's own #ifdef __GLIBC__) see library calls
         target_link_options(test_sampled_endpoint_output PRIVATE -Wl,--export-dynamic)
     endif()
     add_test(NAME test_sampled_endpoint_output COMMAND test_sampled_endpoint_output)
