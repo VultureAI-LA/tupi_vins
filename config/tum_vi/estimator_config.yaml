@@ -98,9 +98,10 @@ downsize_aruco: true
 
 # camera noises and chi-squared threshold multipliers
 # Tupi VINS on TUM-VI outdoors4 (1.03 km, motion-capture ground truth at the start and end): both
-# cameras tracked independently (stereo matching is disabled in this fork), 300 points at FAST 15,
-# 0.8 px update noise and relaxed triangulation gates end 7.8 m from the truth, 0.75 % of the
-# distance; these settings as upstream had them end 24.1 m off (2.23 %). Tuned on this sequence.
+# cameras tracked independently, 300 points at FAST 15, 0.8 px update noise and relaxed triangulation
+# gates end 7.8 m from the truth, 0.75 % of the distance. With stereo matching (use_stereo true) the
+# same settings end at 1.99 %, and this preset as upstream ships it at 3.32 %. Tuned on this sequence.
+# zstudio turns use_stereo on for any synchronized pair; set it back to false under Parameters.
 fi_max_cond_number: 1000000
 fi_max_baseline: 500
 fi_max_dist: 500
