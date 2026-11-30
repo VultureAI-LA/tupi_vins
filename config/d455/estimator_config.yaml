@@ -163,8 +163,14 @@ num_opencv_threads: 4
 histogram_method: "HISTOGRAM"
 
 fi_min_dist: 0.1
-fi_max_dist: 60
-fi_max_baseline: 40
+# D455 (stability): triangulation gates relaxed as in voxl-open-vins-server's highalt2cam
+# profile. A hand-held camera mostly turns, and the default condition-number gate (10000, about
+# 2 deg of parallax) rejected nearly every track, so vision corrected nothing and the estimate
+# drifted on the IMU alone. On three RGB recordings the updates go from 0.6-3.5 to 13-19
+# features each, and a run that diverged at 7 m/s stays below 0.74 m/s.
+fi_max_cond_number: 1000000
+fi_max_baseline: 500
+fi_max_dist: 500
 fi_refine_features: true
 fi_max_runs: 5
 
