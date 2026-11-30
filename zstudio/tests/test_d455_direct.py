@@ -353,7 +353,7 @@ class LiveLogTest(unittest.TestCase):
         log = live_log_from(moving)
         config, notes = generate(log, log.cameras, log.imus[0], tmp / "live", template="d455")
         self.assertIs(ParamFile.load(config).value("init_dyn_use"), False)
-        self.assertTrue(any("set the camera down" in n for n in notes), notes)
+        self.assertTrue(any("hold the camera steady" in n for n in notes), notes)
         log.live = False  # the same data, replayed from its start
         config, notes = generate(log, log.cameras, log.imus[0], tmp / "replay", template="d455")
         self.assertIs(ParamFile.load(config).value("init_dyn_use"), True)
@@ -455,6 +455,38 @@ class Recording(unittest.TestCase):
         self.assertIsNotNone(recorder, "the live log never became ready")
         recorder.close()
         self.assertGreater(committed, 100, "nothing was committed while recording")
+
+    def test_stop_returns_while_the_camera_keeps_streaming(self):
+        """Stop must not wait for the stream to end: the D455 keeps streaming when a recording stops."""
+        records = stream_records(seconds=20.0)
+        log = d455.LiveLog([(2, "RGB")], imu=True)
+        bridge = FakeBridge(records, realtime=True)
+        connection = d455.BridgeConnection(bridge.port)
+
+        def feed():
+            try:
+                for record in connection.records():
+                    log.append(record)
+            except Exception:
+                pass  # the connection closes under it at the end of the test
+
+        producer = threading.Thread(target=feed, daemon=True)
+        producer.start()
+        deadline = time.monotonic() + 10.0
+        while not log.ready and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(log.ready, "the live log never became ready")
+        recorder = d455.BagRecorder(self.tmp / "d455_bag", log)
+        time.sleep(1.0)  # the camera keeps streaming
+        closer = threading.Thread(target=recorder.close, daemon=True)
+        closer.start()
+        closer.join(timeout=5.0)
+        stuck = closer.is_alive()
+        connection.close()
+        producer.join(timeout=5.0)
+        closer.join(timeout=20.0)
+        self.assertFalse(stuck, "Stop waited for the stream to end")
+        self.assertTrue((self.tmp / "d455_bag" / "metadata.yaml").is_file(), "the stopped bag is finished")
 
     def test_a_recording_that_never_closed_opens(self):
         """No metadata.yaml (the recorder crashed before close): it is rebuilt from the database."""

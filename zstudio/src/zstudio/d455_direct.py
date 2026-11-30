@@ -794,9 +794,12 @@ class BagRecorder:
         """
         if self.summary:
             return self.summary
+        # Unsubscribe first: the writer stops only once its queue is empty, and while the D455
+        # streams it never is, so stopping before unsubscribing waited forever (Stop froze the
+        # window and the bag was never finished).
+        self.log.unsubscribe(self.queue)
         self._stop.set()
         self._thread.join()
-        self.log.unsubscribe(self.queue)
         failure = failure or self.failure
         duration = 0.0 if self.first is None else (self.last - self.first) * 1e-9
         imu_count = self.counts.get(f"{BAG_NAMESPACE}/imu", 0)
