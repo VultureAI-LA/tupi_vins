@@ -68,9 +68,10 @@ struct InertialInitializerOptions {
   /// Variance threshold on our acceleration to be classified as moving
   double init_imu_thresh = 1.0;
 
-  /// Static initialization: largest angular-rate standard deviation [rad/s] of the window the biases
-  /// are taken from (<= 0: not checked). The gyro bias is that window's mean rate, and a hand-held
-  /// camera turning slowly passes the accelerometer test, baking its rotation into the bias.
+  /// Static initialization: largest standard deviation [rad/s] of the angular rate, averaged over 0.25 s,
+  /// in the window the biases are taken from (<= 0: not checked). The gyro bias is that window's mean
+  /// rate: a hand-held camera turning slowly passes the accelerometer test and would bake its rotation
+  /// into the bias, while hand tremor and vibration average out of the mean and are not counted.
   double init_static_max_gyro_std = -1.0;
 
   /// Max disparity we will consider the unit to be stationary

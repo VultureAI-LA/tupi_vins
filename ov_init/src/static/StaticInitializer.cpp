@@ -21,10 +21,13 @@
  */
 
 #include "StaticInitializer.h"
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "utils/helper.h"
 
@@ -167,17 +170,26 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
     return false;
   }
 
-  // The gyro bias is the still window's mean rate: that window must be still for the gyroscope too.
-  // A hand-held camera passes the accelerometer test while turning slowly, and its rotation would
-  // become the bias (on a D455, 0.04 rad/s against a true 0.003, turning the estimate at 2 deg/s).
+  // The gyro bias is the still window's mean rate, so that window must not be turning: a hand-held
+  // camera passes the accelerometer test while turning slowly, and its rotation would become the bias
+  // (on a D455, 0.04 rad/s against a true 0.003, turning the estimate at 2 deg/s). Only slow rotation
+  // shifts the mean, so the rate is averaged over 0.25 s before its variation is measured: hand
+  // tremor and vibration average out of the mean and do not refuse a steady hand.
   if (params.init_static_max_gyro_std > 0.0) {
+    const int n = (int)window_2to1.size();
+    const double span = window_2to1.back().timestamp - window_2to1.front().timestamp;
+    const int m = std::max(1, std::min(n, (int)std::lround(0.25 * (n - 1) / std::max(span, 1e-9))));
+    std::vector<Eigen::Vector3d> prefix(n + 1, Eigen::Vector3d::Zero());
+    for (int i = 0; i < n; ++i)
+      prefix[i + 1] = prefix[i] + window_2to1[i].wm;
+    const int k = n - m + 1; // moving averages of m samples
     double w_var = 0.0;
-    for (const ImuData &data : window_2to1)
-      w_var += (data.wm - w_avg_2to1).squaredNorm();
-    const double w_std = std::sqrt(w_var / ((int)window_2to1.size() - 1));
+    for (int i = 0; i < k; ++i)
+      w_var += ((prefix[i + m] - prefix[i]) / m - w_avg_2to1).squaredNorm();
+    const double w_std = k > 1 ? std::sqrt(w_var / (k - 1)) : 0.0;
     if (!(w_std <= params.init_static_max_gyro_std)) {
-      PRINT_INFO(YELLOW "[init-s]: not still: angular rate varies by %.3f rad/s > %.3f; hold the IMU still\n" RESET, w_std,
-                 params.init_static_max_gyro_std);
+      PRINT_INFO(YELLOW "[init-s]: not still: angular rate (0.25 s average) varies by %.3f rad/s > %.3f; hold the IMU still\n" RESET,
+                 w_std, params.init_static_max_gyro_std);
       return false;
     }
   }

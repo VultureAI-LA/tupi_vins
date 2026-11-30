@@ -69,28 +69,36 @@ void stationary(const Result &r, const Eigen::Matrix3d &A, const Eigen::Matrix3d
 }
 } // namespace
 
-// The gyro bias is the still window's mean rate, so with init_static_max_gyro_std a window that
-// turns (a hand-held camera passes the accelerometer test) is refused, and a resting one accepted.
+// The gyro bias is the still window's mean rate, so with init_static_max_gyro_std a window that turns
+// slowly (a hand-held camera passes the accelerometer test) is refused, while a resting one, or a
+// steady hand's tremor, which averages out of the mean, is accepted with the right bias.
 void gyro_stillness() {
   const Eigen::Vector3d am(0.0, 0.0, -9.81), bias(0.003, -0.002, 0.001);  // raw -Z, as the gravity gate expects
-  auto samples = [&](double wobble) {
+  auto samples = [&](double tremor, double turn) {
     auto out = std::make_shared<std::vector<ov_core::ImuData>>();
-    for (int k = 0; k <= 400; ++k) {
-      ov_core::ImuData x; x.timestamp = 10.0 + k / 200.0; x.am = am;
-      x.wm = bias + wobble * Eigen::Vector3d(std::sin(0.7 * k), std::cos(1.1 * k), std::sin(1.9 * k));
+    for (int k = 0; k <= 400; ++k) {  // 200 Hz
+      const double t = k / 200.0;
+      ov_core::ImuData x; x.timestamp = 10.0 + t; x.am = am;
+      x.wm = bias + 0.002 * Eigen::Vector3d(std::sin(1.3 * k), std::cos(1.7 * k), std::sin(2.9 * k)) +  // IMU noise
+             tremor * Eigen::Vector3d(std::sin(0.7 * k), std::cos(1.1 * k), std::sin(1.9 * k)) +  // 22-60 Hz
+             turn * Eigen::Vector3d(std::sin(2 * M_PI * 0.6 * t), std::cos(2 * M_PI * 0.4 * t), std::sin(2 * M_PI * 0.5 * t + 1));
       out->push_back(x);
     }
     return out;
   };
   ov_init::InertialInitializerOptions options;
-  options.init_static_max_gyro_std = 0.02;
-  const auto resting = run(options, samples(0.002));  // IMU noise only
+  options.init_static_max_gyro_std = 0.01;  // the d455 preset's
+  const auto resting = run(options, samples(0.0, 0.0));
   check(resting.ok, "a resting IMU initializes with the gyro check");
   if (resting.ok)
     check((resting.imu->bias_g() - bias).norm() < 2e-3, "a resting window's mean rate is the gyro bias");
-  check(!run(options, samples(0.04)).ok, "a turning hand-held window is refused");
+  const auto steady = run(options, samples(0.04, 0.0));  // varies by 0.05 rad/s, all of it tremor
+  check(steady.ok, "a steady hand's tremor does not refuse the start");
+  if (steady.ok)
+    check((steady.imu->bias_g() - bias).norm() < 2e-3, "tremor averages out of the gyro bias");
+  check(!run(options, samples(0.0, 0.05)).ok, "a slowly turning hand-held window is refused");
   options.init_static_max_gyro_std = -1.0;
-  check(run(options, samples(0.04)).ok, "without the check, the accelerometer test alone decides (as before)");
+  check(run(options, samples(0.0, 0.05)).ok, "without the check, the accelerometer test alone decides (as before)");
 }
 
 int main() {

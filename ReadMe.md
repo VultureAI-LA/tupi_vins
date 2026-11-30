@@ -308,7 +308,7 @@ With `OV_CORE_BUILD_TESTS=ON`, `test_libretrackcl` (the library against ground t
 | `libretrackcl_finest_level` | 1 | finest pyramid level tracked; 0 is full resolution |
 | `libretrackcl_photometric` | false | per-window gain and bias, for input without histogram equalization |
 | `zupt_still_window`, `zupt_still_max_gyro_std`, `zupt_still_max_accel_std` | 0 (off), 0.02, 0.1 | sustained IMU stillness counts as zero velocity (on in the d455 preset) |
-| `init_static_max_gyro_std` | −1 (off) | a static start must also be still for the gyroscope (0.02 in the d455 preset) |
+| `init_static_max_gyro_std` | −1 (off) | a static start must not be turning: the angular rate, averaged over 0.25 s, may vary by at most this [rad/s]; hand tremor does not count (0.01 in the d455 preset) |
 | `async_ring_size`, `async_guard`, `async_stale_factor` | 16, 0.002, 1.5 | asynchronous ingest |
 | `epoch_mode` | on for unsynchronized multi-camera rigs | stochastic exposure ownership |
 | `max_epoch_clones` | 64 | epoch window bound (sized from `camN_fps`) |
