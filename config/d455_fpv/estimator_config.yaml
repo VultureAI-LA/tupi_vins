@@ -1,0 +1,208 @@
+%YAML:1.0
+# RealSense D455 with the VOXL FPV estimator settings: voxl-open-vins-server's VoxlConfig/fpv
+# profile (dev branch, 640f9e2, GPL-3), with only its camera settings adapted to the D455's one
+# global-shutter RGB camera (one camera, no sync partner, reference camera 0). The sensor
+# calibration is the d455 preset's: rs_d455 IMU noise (kalibr_imu_chain.yaml) and the factory
+# camera model (kalibr_imucam_chain.yaml; zstudio fills in the live camera's).
+#
+# Unlike the d455 preset, these settings have no zero-velocity update (try_zupt: false) and
+# start dynamically (init_dyn_use: true), as on a drone that never rests; the d455 preset's
+# sustained-stillness ZUPT and static-start gyro check are therefore absent.
+#
+# Measured on hand-held D455 recordings (2026-11-29): it diverged on two of three RGB recordings
+# (8 and 40 m/s) and on both left-IR ones, where the d455 preset with its relaxed triangulation
+# gates stayed below 0.74 m/s on all three RGB recordings. Prefer d455 for a hand-held camera.
+#
+# Calibration: calibrate the camera-IMU extrinsics and time offset with ov_zcalib (zstudio's
+# Calibrate) and use its calibrated preset. Measured on 2026-11-29: the factory RGB rotation is off
+# by 0.6 deg and the time offset is ~6 ms (5.6 ms RGB, 6.5 ms left IR; t_imu = t_cam + td), which
+# at 2 rad/s moves features by ~4.6 px against the 1.2 px update noise.
+# To improve it: rotate about all three axes (axis diversity was 0.12-0.15), vary acceleration
+# along the IMU's Z while changing tilt, and mix translation with rotation near textured objects;
+# neither run could calibrate the accelerometer (SPLIT_FAILED) or Tg.
+
+verbosity: "INFO" # ALL, DEBUG, INFO, WARNING, ERROR, SILENT
+
+use_fej: true # if first-estimate Jacobians should be used (enable for good consistency)
+integration: "rk4" # discrete, rk4, analytical (if rk4 or analytical used then analytical covariance propagation is used)
+# Camera timing and tracking are separate choices. This example is two cameras
+# sharing exposure-start triggers, with independent mono feature tracking.
+# sync_config in the server conf controls whether using_stereo overrides use_stereo.
+# It does not override force_camera_sync.
+# D455 adaptation: one camera, the RGB one, with nothing to wait for and itself as the time
+# reference (the fpv profile has 2 cameras, forced sync and reference camera 1). The D455's RGB
+# sensor has a global shutter.
+max_cameras: 1
+use_stereo: false
+force_camera_sync: false
+cam_imu_dt_ref_camid: 0
+cam0_shutter: "global"
+cam0_readout_time_s: 0.0
+cam0_fps: 30.0
+
+# Pair using the original hardware exposure-start stamp, then use the configured
+# cam_imu_dt_ref_camid camera's (camera 1 in this profile)
+# center stamp for BOTH views, even if their exposure_ns values differ.
+# For global shutter that stamp is exposure start plus half the reference exposure.
+# For rolling shutter it also includes half the reference readout duration.
+# Per-camera exposure metadata remains unchanged. The live calibrator and replay
+# use this same policy automatically; td keeps the center-frame convention.
+rs_convention: center
+
+# Other configurations
+# - Synchronized stereo matching requires use_stereo true and overlapping views.
+# - Independent camera timing requires force_camera_sync false, use_stereo false,
+#   and epoch_mode true. Each camera then retains its own exposure center.
+# Shared timestamps deliberately approximate simultaneous optical measurements;
+# use independent timing when per-camera exposure-time differences must be modeled.
+# Forced sync waits for every configured camera; it never substitutes a later
+# capture for a missing mate. This does not enable hardware sync in camera-server.
+epoch_mode: false
+async_frame_clones: false
+physical_camera_clones: false
+
+# Bounded camera queues and IMU coverage margin, used in both timing modes.
+# Forced sync uses the stale interval to discard groups missing a camera.
+async_ring_size: 16 # frames per producer queue
+async_guard: 0.002 # seconds of IMU coverage beyond the largest camera offset
+async_stale_factor: 1.5 # live wait limit, in camera frame periods; replay waits for input/EOF
+
+calib_cam_extrinsics: true # if the transform between camera and IMU should be optimized R_ItoC, p_CinI
+calib_cam_intrinsics: true # if camera intrinsics should be optimized (focal, center, distortion)
+calib_cam_timeoffset: true # if timeoffset between camera and IMU should be optimized
+calib_imu_intrinsics: false # if imu intrinsics should be calibrated (rotation and skew-scale matrix)
+calib_imu_g_sensitivity: false # retain the loaded Tg; no online Tg estimation
+
+# These flags govern online VINS estimation. Targetless calibration's seed,
+# estimation, noise and acceptance settings belong in /etc/modalai/ov_calib.yaml.
+# Hotstart consumes committed values without replacing these filter noise settings.
+
+max_clones: 11 # how many clones in the sliding window
+max_slam: 30 # number of features in our state vector
+max_slam_in_update: 15 # update can be split into sequential updates of batches, how many in a batch
+max_msckf_in_update: 10 # how many MSCKF features to use in the update
+dt_slam_delay: 2 # delay before initializing (helps with stability from bad initialization...)
+
+gravity_mag: 9.81 # magnitude of gravity in this location
+
+feat_rep_msckf: "ANCHORED_MSCKF_INVERSE_DEPTH"
+feat_rep_slam: "ANCHORED_MSCKF_INVERSE_DEPTH"
+feat_rep_aruco: "ANCHORED_MSCKF_INVERSE_DEPTH"
+
+# zero velocity update parameters we can use
+# we support either IMU-based or disparity detection.
+try_zupt: false
+zupt_chi2_multipler: 1.0 # set to 0 for only disp-based
+zupt_max_velocity: 0.03
+zupt_noise_multiplier: 1
+zupt_max_disparity: 8 # set to 0 for only imu-based
+zupt_only_at_beginning: true
+prop_window: 0.1
+zupt_prop_window: 0.1
+
+# Initialization
+
+init_window_time: 2.0 # how many seconds to collect initialization information
+init_imu_thresh: 1.0 # threshold for variance of the accelerometer to detect a "jerk" in motion
+init_max_disparity: 20.0 # max disparity to consider the platform stationary (dependent on resolution)
+init_max_features: 50 # how many features to track during initialization (saves on computation)
+
+init_dyn_use: true # if dynamic initialization should be used
+init_dyn_mle_opt_calib: false # keep calibration fixed during initialization
+init_dyn_mle_max_iter: 50 # how many iterations the MLE refinement should use (zero to skip the MLE)
+init_dyn_mle_max_time: 0.05 # how many seconds the MLE should be completed in
+init_dyn_mle_max_threads: 4 # how many threads the MLE should use
+init_dyn_num_pose: 8 # number of poses to use within our window time (evenly spaced)
+init_dyn_min_deg: 5.0 # orientation change needed to try to init
+
+init_dyn_inflation_ori: 30 # what to inflate the recovered q_GtoI covariance by
+init_dyn_inflation_vel: 150 # what to inflate the recovered v_IinG covariance by
+init_dyn_inflation_bg: 10 # what to inflate the recovered bias_g covariance by
+init_dyn_inflation_ba: 150 # what to inflate the recovered bias_a covariance by
+init_dyn_min_rec_cond: 1e-12 # reciprocal condition number thresh for info inversion
+# Transfer initializer poses and their joint covariance into the EKF.
+# Requires init_dyn_num_pose <= max_clones.
+init_warmstart_inject: true
+
+init_dyn_bias_g: [ 0.001, 0.001, 0.001 ] # initial gyroscope bias guess
+init_dyn_bias_a: [ 0.001, 0.001, 0.001 ] # initial accelerometer bias guess
+init_gravity_max_angle: 180.0 # dynamic initialization's initial tilt limit, degrees
+init_static_gravity_max_angle: 180.0 # static initialization tilt limit; negative reuses the dynamic limit
+init_dyn_grav_prior_sigma: 0.5 # +Z gravity prior sigma, m/s^2; <=0 disables
+init_dyn_grav_gate_deg: 30.0 # dynamic post-solve gravity tilt limit, degrees from +Z
+# Levenberg-Marquardt damping: minimum, rejected-step growth, initial value.
+init_dyn_mle_lm_min_lambda: 1.0e-12
+init_dyn_mle_lm_nu_growth: 2.0
+init_dyn_mle_lm_initial_lambda: 1.0e-4
+# A soft reset may reuse the previous filter's bias with its uncertainty.
+# Reject snapshots outside these bounds; fall back to the configured bias seeds.
+init_dyn_reset_prior_use: true
+init_dyn_reset_prior_max_bg: 0.2 # reject the snapshot if |bg| exceeds this (rad/s)
+init_dyn_reset_prior_max_ba: 1.0 # reject the snapshot if |ba| exceeds this (m/s^2)
+init_dyn_reset_prior_max_sigma_bg: 0.05 # reject if any bg sigma (after random-walk age inflation) exceeds this
+init_dyn_reset_prior_max_sigma_ba: 0.5 # reject if any ba sigma (after random-walk age inflation) exceeds this
+init_dyn_reset_prior_sigma_floor_bg: 0.005 # floor on the tightened bg prior sigma (protects MLE conditioning)
+init_dyn_reset_prior_sigma_floor_ba: 0.02 # floor on the tightened ba prior sigma
+init_dyn_reset_prior_divergence_infl: 3.0 # sigma inflation when the soft reset fired with health errors pending (divergence-suspected)
+init_dyn_fix_ba_on_reset: false # hard-freeze ba during a reset re-init ("biases known" mode); injected ba covariance = floored prior variance. Requires an accepted prior; tightened-prior mode (false) is the safe default.
+init_dyn_mle_ftol: 1.0e-6 # MLE relative cost decrease termination tolerance
+
+# Optional diagnostics
+
+record_timing_information: false # if we want to record timing information of the method
+# https://docs.openvins.com/eval-timing.html#eval-ov-timing-flame
+record_timing_filepath: "/tmp/traj_timing.txt"
+
+# Save the simulation state and its diagonal covariance.
+# use this with rosrun ov_eval error_simulation
+save_total_state: false
+filepath_est: "/tmp/ov_estimate.txt"
+filepath_std: "/tmp/ov_estimate_std.txt"
+filepath_gt: "/tmp/ov_groundtruth.txt"
+
+# Feature tracking
+use_klt: true # if true we will use KLT, otherwise use a ORB descriptor + robust matching
+use_gpu: true
+num_pts: 50 # number of points (per camera) we will extract and try to track
+# threshold for fast extraction (warning: lower threshs can be expensive)
+fast_threshold: 15
+grid_x: 5 # extraction sub-grid count for horizontal direction (uniform tracking)
+grid_y: 5 # extraction sub-grid count for vertical direction (uniform tracking)
+min_px_dist: 50 # distance between features (features near each other provide less information)
+knn_ratio: 0.70 # descriptor knn threshold for the top two descriptor matches
+track_frequency: 30.0 # frequency we will perform feature tracking at (in frames per second / hertz)
+downsample_cameras: false # will downsample image in half if true
+# -1: auto, 0-1: serial, >1: number of threads
+num_opencv_threads: 4
+histogram_method: "HISTOGRAM" # NONE, HISTOGRAM, CLAHE
+
+
+fi_min_dist: 0.1
+fi_max_dist: 60
+fi_max_baseline: 40
+fi_refine_features: true # if we should refine the features after tracking
+fi_max_runs: 5 # how many times to refine the features
+# aruco tag tracker for the system
+# DICT_6X6_1000 from https://chev.me/arucogen/
+use_aruco: false
+num_aruco: 1024
+downsize_aruco: true
+
+# Filter reprojection noise (pixels) and chi-squared threshold multipliers.
+# These weight VINS updates. Calibration camera sigmas are configured separately
+# in ov_calib.yaml; changing them does not change these filter settings.
+up_msckf_sigma_px: 1.2
+up_msckf_chi2_multipler: 20.0
+up_slam_sigma_px: 1.2
+up_slam_chi2_multipler: 1.0
+up_aruco_sigma_px: 1.0
+up_aruco_chi2_multipler: 3.5
+
+# masks for our images
+use_mask: false
+
+
+# Sensor models, IMU noise and camera spatial/temporal calibration.
+# Paths are relative to this estimator_config.yaml.
+relative_config_imu: "kalibr_imu_chain.yaml"
+relative_config_imucam: "kalibr_imucam_chain.yaml"
