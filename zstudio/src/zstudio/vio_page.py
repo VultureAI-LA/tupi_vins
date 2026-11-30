@@ -402,8 +402,8 @@ class VioPage(QWidget):
         self.readiness.setSpacing(4)
         card.box.addLayout(self.readiness)
         self.live_tip = label(
-            "Live: set the camera down for about 2 s, then pick it up and move it; a hand-held "
-            "pause is not still enough to start. Putting it down again holds the estimate.",
+            "Live: hold the camera steady, or set it down, for about 2 s, then move it. Putting it "
+            "down again holds the estimate.",
             8.5,
             MUTED,
         )
@@ -1099,8 +1099,8 @@ class VioPage(QWidget):
         self.run_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.view.status = (
-            "Set the camera down for about 2 s, then move it: OpenVINS starts from rest, and a "
-            "hand-held pause is not still enough."
+            "Hold the camera steady, or set it down, for about 2 s, then move it: OpenVINS starts "
+            "from a still moment."
             if self.is_live
             else "Waiting for the filter to initialize…"
         )
@@ -1127,7 +1127,7 @@ class VioPage(QWidget):
                 f"[vio] diverged ({why}); estimator restarted ({self.live_restarts} so far)"
             )
             self.notes.setText(
-                f"Diverged ({why}) and restarted {self.live_restarts}x. Set the camera down for "
+                f"Diverged ({why}) and restarted {self.live_restarts}x. Hold the camera steady for "
                 "about 2 s to re-initialize; avoid fast rotation in dim light (motion blur)."
             )
         self.notify.emit(f"Live VIO diverged ({why}); restarted the estimator.", True)
