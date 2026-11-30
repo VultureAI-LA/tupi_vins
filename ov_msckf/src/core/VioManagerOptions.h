@@ -619,10 +619,11 @@ struct VioManagerOptions {
   bool libretrackcl_photometric = false;
   /// LibreTrackCL: forward-backward round-trip limit [px] (the RANSAC threshold); 0 disables it.
   double libretrackcl_max_fb_error = 2.0;
-  /// LibreTrackCL: finest pyramid level tracked. 1 skips full resolution and doubles the level-1
-  /// result: longer tracks, faster, ~0.03 px precision instead of ~0.012 px (far below the pixel
-  /// noise); 0 tracks at full resolution like the CPU tracker.
-  int libretrackcl_finest_level = 1;
+  /// LibreTrackCL: finest pyramid level tracked. 0 tracks at full resolution like the CPU tracker;
+  /// 1 skips it and doubles the level-1 result: faster and longer tracks, but ~0.03 px precision
+  /// instead of ~0.012 px, which the filter feels: on TUM-VI outdoors4 (monocular) the drift rose
+  /// from 1.25 % to 3.90 % of the distance travelled.
+  int libretrackcl_finest_level = 0;
 
   // Session-static stereo calibration packed for libmodal-flow. Populated by
   // VoxlConfigure (intrinsics + composed extrinsic) and marked valid once the

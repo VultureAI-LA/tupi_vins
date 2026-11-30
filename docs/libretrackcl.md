@@ -35,7 +35,9 @@ On top of that, LibreTrackCL adds:
   found.
 - **Gyro prediction** (`TrackLibreCL`): each track starts where the gyro says the camera's
   rotation moved it. Fast turns then stay within the pyramid's reach.
-- **Finest level**: tracking can stop at pyramid level 1 and double the result.
+- **Finest level**: tracking can stop at pyramid level 1 and double the result, for speed. Full
+  resolution is the default: on TUM-VI outdoors4 (monocular, 1.07 km) level 1 raised the drift
+  from 1.25 % to 3.90 % of the distance travelled.
 - **Optional gain and bias per window**: for input that is not histogram-equalized. Classic KLT
   always runs first at the finest level. Gain and bias are added only where a score test finds
   them significant (1% level) and at least a 5% gain or 5 gray levels. Smaller apparent changes
@@ -69,7 +71,7 @@ use_gpu: true
 gpu_tracker: libretrackcl          # auto: TrackOCL if built with libmodal-flow, else LibreTrackCL
 libretrackcl_gyro_prediction: true # false: tracks start from their last position, as in TrackKLT
 libretrackcl_max_fb_error: 2.0     # px, the RANSAC threshold that follows; 0 disables the check
-libretrackcl_finest_level: 1       # 0 tracks at full resolution, like TrackKLT
+libretrackcl_finest_level: 0       # 1 skips full resolution: faster, less precise
 libretrackcl_photometric: false    # true for input without histogram equalization
 ```
 

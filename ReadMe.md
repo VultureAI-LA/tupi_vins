@@ -247,7 +247,7 @@ use_gpu: true
 gpu_tracker: auto                  # auto, libretrackcl or modal_flow
 libretrackcl_gyro_prediction: true # false: tracks start from their last position, as in TrackKLT
 libretrackcl_max_fb_error: 2.0     # px, the RANSAC threshold that follows; 0 disables the check
-libretrackcl_finest_level: 1       # 0 tracks at full resolution, like TrackKLT
+libretrackcl_finest_level: 0       # 1 skips full resolution: faster, less precise
 libretrackcl_photometric: false    # true for input without histogram equalization
 ```
 
@@ -305,7 +305,7 @@ With `OV_CORE_BUILD_TESTS=ON`, `test_libretrackcl` (the library against ground t
 | `gpu_tracker` | auto | `auto` (TrackOCL if built, else LibreTrackCL), `libretrackcl` or `modal_flow` |
 | `libretrackcl_gyro_prediction` | true | LibreTrackCL starts tracks from the gyro-predicted position |
 | `libretrackcl_max_fb_error` | 2.0 (px) | LibreTrackCL forward-backward check; 0 disables it |
-| `libretrackcl_finest_level` | 1 | finest pyramid level tracked; 0 is full resolution |
+| `libretrackcl_finest_level` | 0 | finest pyramid level tracked; 1 skips full resolution (faster, less precise) |
 | `libretrackcl_photometric` | false | per-window gain and bias, for input without histogram equalization |
 | `zupt_still_window`, `zupt_still_max_gyro_std`, `zupt_still_max_accel_std` | 0 (off), 0.02, 0.1 | sustained IMU stillness counts as zero velocity (on in the d455 preset) |
 | `init_static_max_gyro_std` | −1 (off) | a static start must not be turning: the angular rate, averaged over 0.25 s, may vary by at most this [rad/s]; hand tremor does not count (0.01 in the d455 preset) |
