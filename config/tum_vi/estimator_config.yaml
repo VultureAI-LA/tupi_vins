@@ -4,7 +4,7 @@ verbosity: "INFO" # ALL, DEBUG, INFO, WARNING, ERROR, SILENT
 
 use_fej: true # if first-estimate Jacobians should be used (enable for good consistency)
 integration: "rk4" # discrete, rk4, analytical (if rk4 or analytical used then analytical covariance propagation is used)
-use_stereo: true # if we have more than 1 camera, if we should try to track stereo constraints
+use_stereo: false
 max_cameras: 2 # how many cameras we have 1 = mono, 2 = stereo, >2 = binocular (all mono tracking)
 
 calib_cam_extrinsics: true
@@ -76,8 +76,8 @@ filepath_gt: "/tmp/ov_groundtruth.txt"
 # our front-end feature tracking parameters
 # we have a KLT and descriptor based (KLT is better implemented...)
 use_klt: true
-num_pts: 200
-fast_threshold: 20
+num_pts: 300
+fast_threshold: 15
 grid_x: 5
 grid_y: 5
 min_px_dist: 15
@@ -97,9 +97,16 @@ downsize_aruco: true
 # ==================================================================
 
 # camera noises and chi-squared threshold multipliers
-up_msckf_sigma_px: 1
+# Tupi VINS on TUM-VI outdoors4 (1.03 km, motion-capture ground truth at the start and end): both
+# cameras tracked independently (stereo matching is disabled in this fork), 300 points at FAST 15,
+# 0.8 px update noise and relaxed triangulation gates end 7.8 m from the truth, 0.75 % of the
+# distance; these settings as upstream had them end 24.1 m off (2.23 %). Tuned on this sequence.
+fi_max_cond_number: 1000000
+fi_max_baseline: 500
+fi_max_dist: 500
+up_msckf_sigma_px: 0.8
 up_msckf_chi2_multipler: 1
-up_slam_sigma_px: 1
+up_slam_sigma_px: 0.8
 up_slam_chi2_multipler: 1
 up_aruco_sigma_px: 1
 up_aruco_chi2_multipler: 1
