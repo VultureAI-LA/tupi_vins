@@ -125,13 +125,28 @@ macOS's OpenCL submits through Metal at about 1-2 ms per round trip, so on this 
 tracker is faster. The GPU path is for devices whose CPU is the bottleneck.
 
 **Real D455 video.** A handheld recording, d455 preset with histogram equalization. There is no
-ground truth, so these are track statistics, not trajectory accuracy:
+ground truth, so these are track statistics, not trajectory accuracy. Level 1 was the default when
+this was measured; the rows after the second change one setting from it:
 
 | Tracker | Features/frame | Mean track life (frames) | ms/frame |
 |---|---|---|---|
 | TrackKLT | 57.9 | 11.7 | 2.0 |
-| LibreTrackCL, defaults (level 1, 2 px check, gyro) | 57.8 | 13.6 | 4.8 |
-| LibreTrackCL at level 0 | 54.9 | 11.0 | 5.7 |
+| LibreTrackCL at level 1, 2 px check, gyro | 57.8 | 13.6 | 4.8 |
+| LibreTrackCL at level 0 (now the default) | 54.9 | 11.0 | 5.7 |
 | LibreTrackCL without gyro prediction | 58.5 | 13.4 | 4.9 |
 | LibreTrackCL with gain/bias | 58.3 | 12.9 | 5.4 |
 | LibreTrackCL without the forward-backward check | 63.2 | 14.3 | 4.2 |
+
+**TUM-VI outdoors4, with ground truth.** A walk of just over 1 km that starts and ends in a
+motion-capture room. The estimate is aligned on the start, and its error at the end is given as a
+share of the distance travelled:
+
+| Setup | TrackKLT | LibreTrackCL | LibreTrackCL at level 1 |
+|---|---|---|---|
+| One camera, relaxed triangulation gates | 1.68 % | 1.25 % | 3.90 % |
+| Two cameras, the `tum_vi` preset | 0.75 % | 1.14 % | |
+
+On one camera, LibreTrackCL ends at 1.71 % without the forward-backward check and at 2.02 % without
+gyro prediction. This is one sequence, and small setting changes move the result: TrackKLT on two
+cameras ends between 0.75 % and 1.77 % as the update noise varies from 0.7 to 1.0 px. Of these
+differences, only level 1's penalty is clearly larger than that spread.
