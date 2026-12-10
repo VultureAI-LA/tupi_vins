@@ -22,6 +22,7 @@
 
 #include "ROS2Visualizer.h"
 #include <cassert>
+#include <type_traits>
 
 #include "core/VioManager.h"
 #include "ros/ROSVisualizerHelper.h"
@@ -38,6 +39,22 @@
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+namespace {
+
+// message_filters made the QoS argument mandatory (and an rclcpp::QoS) in newer
+// ROS 2 releases; older ones only take (node, topic). QoS(10) is keep-last 10,
+// reliable, volatile: the same as the old default rmw_qos_profile_default.
+template <typename SubT, typename NodeT>
+std::shared_ptr<SubT> make_sync_subscriber(const std::shared_ptr<NodeT> &node, const std::string &topic) {
+  if constexpr (std::is_constructible_v<SubT, const std::shared_ptr<NodeT> &, const std::string &, const rclcpp::QoS &>) {
+    return std::make_shared<SubT>(node, topic, rclcpp::QoS(10));
+  } else {
+    return std::make_shared<SubT>(node, topic);
+  }
+}
+
+} // namespace
 
 ROS2Visualizer::ROS2Visualizer(std::shared_ptr<rclcpp::Node> node, std::shared_ptr<VioManager> app, std::shared_ptr<Simulator> sim)
     : _node(node), _app(app), _sim(sim) {
@@ -214,8 +231,8 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
     parser->parse_external("relative_config_imucam", "cam" + std::to_string(0), "rostopic", cam_topic0);
     parser->parse_external("relative_config_imucam", "cam" + std::to_string(1), "rostopic", cam_topic1);
     // Create sync filter (they have unique pointers internally, so we have to use move logic here...)
-    auto image_sub0 = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(_node, cam_topic0);
-    auto image_sub1 = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image>>(_node, cam_topic1);
+    auto image_sub0 = make_sync_subscriber<message_filters::Subscriber<sensor_msgs::msg::Image>>(_node, cam_topic0);
+    auto image_sub1 = make_sync_subscriber<message_filters::Subscriber<sensor_msgs::msg::Image>>(_node, cam_topic1);
     auto sync = std::make_shared<message_filters::Synchronizer<sync_pol>>(sync_pol(10), *image_sub0, *image_sub1);
     sync->registerCallback(std::bind(&ROS2Visualizer::callback_stereo, this, std::placeholders::_1, std::placeholders::_2, 0, 1));
     // sync->registerCallback([](const sensor_msgs::msg::Image::SharedPtr msg0, const sensor_msgs::msg::Image::SharedPtr msg1)
