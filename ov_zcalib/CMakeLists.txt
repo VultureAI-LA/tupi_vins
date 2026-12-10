@@ -35,6 +35,7 @@ if (CATKIN_DEVEL_PREFIX OR "$ENV{ROS_VERSION}" STREQUAL "1")
     include_directories(${catkin_INCLUDE_DIRS})
 elseif ("$ENV{ROS_VERSION}" STREQUAL "2")
     find_package(ament_cmake REQUIRED)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/AmentTargetDependenciesCompat.cmake)
     find_package(rclcpp REQUIRED)
     find_package(sensor_msgs REQUIRED)
     find_package(cv_bridge REQUIRED)
@@ -186,7 +187,11 @@ endif ()
 # consumes the tracker-free session record, so DISABLE_TRACK_KLT does not
 # constrain it — on-target replay is how solve-time work gets measured.
 add_executable(ov_zcalibrate src/run_calibrate.cpp)
-target_link_libraries(ov_zcalibrate ov_zcalib_lib)
+# ov_core's inline camera models call OpenCV (cv::fisheye in CamEqui.h). An
+# installed ov_core (colcon) does not carry OpenCV along, so link it here.
+find_package(OpenCV REQUIRED)
+target_include_directories(ov_zcalibrate PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(ov_zcalibrate ov_zcalib_lib ${OpenCV_LIBRARIES})
 if (ZCALIB_ROS_VERSION EQUAL 0)
     set_target_properties(ov_zcalib_lib PROPERTIES INSTALL_RPATH "${OV_ORIGIN}")
     set_target_properties(ov_zcalibrate PROPERTIES INSTALL_RPATH "${OV_ORIGIN}/../${CMAKE_INSTALL_LIBDIR}")
