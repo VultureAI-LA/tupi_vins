@@ -8,6 +8,7 @@ cmake_minimum_required(VERSION 3.5)
 
 # Find ros dependencies
 find_package(ament_cmake REQUIRED)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/AmentTargetDependenciesCompat.cmake)
 find_package(rclcpp REQUIRED)
 find_package(cv_bridge REQUIRED)
 

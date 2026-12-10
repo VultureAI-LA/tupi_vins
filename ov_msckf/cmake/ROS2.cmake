@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.5)
 
 # Find ROS build system
 find_package(ament_cmake REQUIRED)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/AmentTargetDependenciesCompat.cmake)
 find_package(rclcpp REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)

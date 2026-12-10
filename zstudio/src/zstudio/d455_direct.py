@@ -353,8 +353,9 @@ class LiveLog(LogSource):
     kind = "d455"
     live = True
 
-    def __init__(self, cameras, imu=True, name="D455 live"):
+    def __init__(self, cameras, imu=True, name="D455 live", label="D455 live (zstudio_d455_bridge)"):
         super().__init__(name)
+        self._label = label
         self.device = {}
         self.lock = threading.RLock()
         self._subscribers = []
@@ -392,7 +393,7 @@ class LiveLog(LogSource):
 
     @property
     def format_label(self):
-        return "D455 live (zstudio_d455_bridge)"
+        return self._label
 
     @property
     def overrides_path(self):

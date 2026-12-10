@@ -167,6 +167,7 @@ class CalibrationPage(QWidget):
         self.preferences = preferences
         self.log = None
         self.live_log = None
+        self.live_camera_boxes = []
         self.session_path = ""
         self.camera_boxes = []
         self.readouts = {}
@@ -226,7 +227,7 @@ class CalibrationPage(QWidget):
         live_layout.setContentsMargins(0, 0, 0, 0)
         live_layout.setSpacing(6)
         live_caption = label(
-            "Calibrate while the D455 moves: the engine tracks the RGB camera, records a "
+            "Calibrate while the D455 moves: the engine tracks the checked cameras, records a "
             "replayable session and tells you what motion it still needs. Start still, then "
             "rotate about every axis and translate.",
             9,
@@ -234,6 +235,9 @@ class CalibrationPage(QWidget):
         )
         live_caption.setWordWrap(True)
         live_layout.addWidget(live_caption)
+        self.live_camera_list = QVBoxLayout()
+        self.live_camera_list.setSpacing(4)
+        live_layout.addLayout(self.live_camera_list)
         self.live_stop_ready = QCheckBox("Finish by itself when enough information is collected")
         self.live_stop_ready.setChecked(True)
         live_layout.addWidget(self.live_stop_ready)
@@ -531,14 +535,14 @@ class CalibrationPage(QWidget):
         }
 
     def live_extrinsics(self):
-        """(q_ItoC, p_IinC) of the live D455's camera from its factory calibration, or None."""
-        live = self.live_log
-        if live is None or not live.cameras or not live.imus:
+        """(q_ItoC, p_IinC) of the first chosen live camera from its factory calibration, or None."""
+        live, cams = self.live_log, self.chosen_live_cameras()
+        if live is None or not cams or not live.imus:
             return None
         from .logsession import camera_extrinsics
 
         try:
-            return camera_extrinsics(live, live.imus[0], live.cameras[0])
+            return camera_extrinsics(live, live.imus[0], cams[0])
         except Exception:
             return None
 
@@ -774,6 +778,9 @@ class CalibrationPage(QWidget):
     def chosen_cameras(self):
         return [b.cam for b in self.camera_boxes if b.isChecked() and b.isEnabled()]
 
+    def chosen_live_cameras(self):
+        return [b.cam for b in self.live_camera_boxes if b.isChecked() and b.isEnabled()]
+
     def chosen_imu(self):
         if self.log is None:
             return None
@@ -886,12 +893,22 @@ class CalibrationPage(QWidget):
             self.checks.addWidget(
                 _check(
                     ok,
-                    "Live D455 delivering RGB, IMU and its factory calibration"
+                    "Live D455 delivering images, IMU and its factory calibration"
                     if ok
-                    else "Connect a D455 (direct) source and wait until it is ready",
+                    else "Connect a D455 source (direct or ROS 2) and wait until it is ready",
                 )
             )
             if ok:
+                live_cams = self.chosen_live_cameras()
+                ready &= bool(live_cams)
+                self.checks.addWidget(
+                    _check(
+                        bool(live_cams),
+                        "Calibrating " + ", ".join(c.label for c in live_cams)
+                        if live_cams
+                        else "Select at least one live camera to calibrate",
+                    )
+                )
                 rate = live.imu_rate
                 fast = rate >= 200.0
                 ready &= fast
@@ -1019,9 +1036,12 @@ class CalibrationPage(QWidget):
             live = self.live_log
             if live is None or not live.ready or not live.imus:
                 raise ValueError("The live D455 is not ready yet.")
+            cameras = self.chosen_live_cameras()
+            if not cameras:
+                raise ValueError("Select at least one live camera to calibrate.")
             out.update(
                 live=live,
-                cameras=list(live.cameras),
+                cameras=cameras,
                 imu=live.imus[0],
                 stop_when_ready=self.live_stop_ready.isChecked(),
                 seed=self._extrinsic_seed(self.live_extrinsics(), profile),
@@ -1148,6 +1168,26 @@ class CalibrationPage(QWidget):
 
     def set_live(self, log):
         """Offer (or withdraw, with None) a live D455 as a calibration source."""
+        previous = {b.cam.name for b in self.live_camera_boxes if b.isChecked()}
+        for box in self.live_camera_boxes:
+            box.setParent(None)
+            box.deleteLater()
+        self.live_camera_boxes = []
+        if log is not None:
+            usable = [c for c in log.cameras if c.intrinsics is not None]
+            # Keep the last choice across reconnects; otherwise the RGB camera alone.
+            wanted = {c.name for c in usable if c.name in previous} or {
+                c.name for c in usable if getattr(c, "stream", None) == 2
+            } or {c.name for c in usable[:1]}
+            for cam in log.cameras:
+                box = QCheckBox(f"{cam.label}  ·  {cam.width}×{cam.height}")
+                box.cam = cam
+                box.setEnabled(cam.intrinsics is not None)
+                box.setChecked(cam.name in wanted)
+                box.setToolTip("" if cam.intrinsics is not None else "no CameraInfo yet")
+                box.toggled.connect(lambda *_: self._refresh())
+                self.live_camera_list.addWidget(box)
+                self.live_camera_boxes.append(box)
         self.live_log = log
         self.source.set_enabled_value("live", log is not None)
         if log is None and self.source.value() == "live" and self.cancel_button.isHidden():

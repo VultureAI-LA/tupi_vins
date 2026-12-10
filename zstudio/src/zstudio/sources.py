@@ -4,12 +4,14 @@ from collections import deque
 from dataclasses import dataclass, field
 from threading import Lock
 import os
+import re
 import struct
 import time
 
 import numpy as np
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtGui import QImage
+from .geometry import RigConfig, RigEdge, quat_xyzw_matrix
 from .model import Camera, Frame, POINT_DTYPE
 
 # ROS-free D455 transport (see d455_direct): zstudio_d455_bridge, run with sudo
@@ -160,17 +162,13 @@ def message_time(message):
     return float(stamp.secs) + float(stamp.nsecs) * 1.0e-9
 
 
-def image_from_message(message):
-    """Respect row stride, endian, and channel order; detach from the ROS message."""
+def message_pixels(message):
+    """Pixels of a ROS Image as a detached uint8 array: (h, w) gray, or (h, w, 3|4) RGB(A).
+
+    Respects row stride, endian, and channel order; 16-bit gray keeps its top byte.
+    """
     enc = message.encoding.lower()
-    formats = {
-        "mono8": (1, QImage.Format_Grayscale8),
-        "8uc1": (1, QImage.Format_Grayscale8),
-        "rgb8": (3, QImage.Format_RGB888),
-        "bgr8": (3, QImage.Format_RGB888),
-        "rgba8": (4, QImage.Format_RGBA8888),
-        "bgra8": (4, QImage.Format_RGBA8888),
-    }
+    channels_of = {"mono8": 1, "8uc1": 1, "rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}
     width, height, step = int(message.width), int(message.height), int(message.step)
     if (
         width <= 0
@@ -187,13 +185,12 @@ def image_from_message(message):
             raise ValueError("Image row stride is too small.")
         dtype = np.dtype(">u2" if message.is_bigendian else "<u2")
         pixels = rows[:, : width * 2].copy().view(dtype).reshape(height, width)
-        gray = (pixels >> 8).astype(np.uint8)
-        return QImage(gray.data, width, height, width, QImage.Format_Grayscale8).copy()
-    if enc not in formats:
+        return (pixels >> 8).astype(np.uint8)
+    if enc not in channels_of:
         raise ValueError(
             f"Viewer does not support {message.encoding}; publish mono8, rgb8, or bgr8."
         )
-    channels, fmt = formats[enc]
+    channels = channels_of[enc]
     if step < width * channels:
         raise ValueError("Image row stride is too small.")
     pixels = rows[:, : width * channels].reshape(height, width, channels)
@@ -201,14 +198,36 @@ def image_from_message(message):
         pixels = pixels[:, :, ::-1]
     elif enc == "bgra8":
         pixels = pixels[:, :, [2, 1, 0, 3]]
-    pixels = pixels.copy()
+    if channels == 1:
+        pixels = pixels[:, :, 0]
+    return np.ascontiguousarray(pixels)
+
+
+def image_from_message(message):
+    """A detached QImage of a ROS Image (see ``message_pixels``)."""
+    pixels = message_pixels(message)
+    height, width = pixels.shape[:2]
+    if pixels.ndim == 2:
+        return QImage(pixels.data, width, height, width, QImage.Format_Grayscale8).copy()
+    channels = pixels.shape[2]
+    fmt = QImage.Format_RGB888 if channels == 3 else QImage.Format_RGBA8888
     return QImage(pixels.data, width, height, width * channels, fmt).copy()
+
+
+# realsense-ros topics, directly or through ov_zcalib_realsense_bridge, by D455 stream id.
+_ROS_D455_STREAM = re.compile(r"^/(?:zcalib/d455|camera/camera)/(infra1|infra2|color)/image")
+
+
+def ros_d455_stream(topic):
+    """The D455 stream id (d455_direct.STREAMS order) a ROS image topic carries, or None."""
+    match = _ROS_D455_STREAM.match(str(topic))
+    return {"infra1": 0, "infra2": 1, "color": 2}[match.group(1)] if match else None
 
 
 class RosSource(QThread):
     state = pyqtSignal(str)
     problem = pyqtSignal(str)
-    live_ready = pyqtSignal(object)  # LiveLog, once a direct source has its calibration
+    live_ready = pyqtSignal(object)  # LiveLog, once a D455 source (direct or ROS 2) is ready
     # Summary dict of a bag recording the source ended on its own (write failure or
     # source shutdown); a failed one carries "failed". Not emitted for stop_recording().
     recording_ended = pyqtSignal(object)
@@ -237,6 +256,7 @@ class RosSource(QThread):
         self.imu_received_at = 0.0
         self._last_error = ""
         self.live_log = None
+        self._live = None  # ROS 2 D455 feed into live_log (see _ros2_live_start)
         self.recorder = None
         self._recorder_lock = Lock()
 
@@ -270,8 +290,17 @@ class RosSource(QThread):
         return wrapped
 
     def _image(self, message, camera_index=0):
-        image = image_from_message(message)
+        pixels = message_pixels(message)
+        height, width = pixels.shape[:2]
+        if pixels.ndim == 2:
+            image = QImage(pixels.data, width, height, width, QImage.Format_Grayscale8).copy()
+        else:
+            channels = pixels.shape[2]
+            fmt = QImage.Format_RGB888 if channels == 3 else QImage.Format_RGBA8888
+            image = QImage(pixels.data, width, height, width * channels, fmt).copy()
         stamp = message_time(message)
+        if self._live is not None:
+            self._live_image(camera_index, stamp, pixels)
         with self.lock:
             cam = self.cameras[camera_index]
             cam.update(
@@ -290,6 +319,8 @@ class RosSource(QThread):
         with self.lock:
             self.imu.append(sample)
             self.imu_received_at = time.monotonic()
+        if self._live is not None:
+            self._live_imu(message, sample)
 
     def _info(self, message, camera_index=0):
         k = message.k if hasattr(message, "k") else message.K
@@ -305,6 +336,8 @@ class RosSource(QThread):
         )
         with self.lock:
             self.cameras[camera_index].update(camera=cam, info=True)
+        if self._live is not None:
+            self._live_info(message, camera_index, k, d)
 
     def _tracks(self, message):
         points = np.zeros(len(message.points), dtype=POINT_DTYPE)
@@ -407,6 +440,18 @@ class RosSource(QThread):
                     else qos_profile_sensor_data
                 )
                 node.create_subscription(typ, topic, self._protect(callback), qos)
+            if self._ros2_live_start():
+                from rclpy.qos import DurabilityPolicy
+                from tf2_msgs.msg import TFMessage
+
+                latched = QoSProfile(
+                    depth=100,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                )
+                node.create_subscription(
+                    TFMessage, "/tf_static", self._protect(self._live_tf), latched
+                )
             self.state.emit("Connected · waiting for topics")
             while not self.isInterruptionRequested() and context.ok():
                 executor.spin_once(timeout_sec=0.05)
@@ -417,6 +462,128 @@ class RosSource(QThread):
                 node.destroy_node()
             if context.ok():
                 context.shutdown()
+
+    # -- D455 over ROS 2 -------------------------------------------------------
+    # realsense-ros topics (directly or through ov_zcalib_realsense_bridge) feed the
+    # same LiveLog as the direct bridge, so the VIO and calibration pages can use
+    # them live: images, CameraInfo, IMU, and IMU -> camera extrinsics composed
+    # from /tf_static.
+    def _ros2_live_start(self):
+        """Build live_log when the cameras are D455 streams and an IMU topic is set."""
+        from . import d455_direct as d455
+
+        streams = {}
+        for index, cam in enumerate(self.camera_settings):
+            stream = ros_d455_stream(cam["image_topic"])
+            if stream is not None and stream not in streams.values():
+                streams[index] = stream
+        if not streams or not self.settings.imu_topic:
+            return False
+        self.live_log = d455.LiveLog(
+            [(stream, self.camera_settings[i]["camera_name"]) for i, stream in streams.items()],
+            imu=True,
+            label="D455 live (ROS 2)",
+        )
+        # What the direct bridge reports in its HELLO, here from the connection profile
+        # (d455.launch.py: manual exposure, exposure-centered stamps from the bridge).
+        first = self.camera_settings[next(iter(streams))]
+        device = {"name": "RealSense D455", "transport": "ROS 2"}
+        if first["exposure_s"] > 0:
+            device["exposure_ms"] = round(first["exposure_s"] * 1e3, 3)
+        device["stamps"] = (
+            "exposure center (connection profile)"
+            if first["timestamp_reference"] == "center"
+            else "frame start (connection profile)"
+        )
+        self.live_log.append(d455.Hello(device))
+        self._live = dict(
+            d455=d455,
+            streams=streams,  # camera index -> D455 stream id
+            frames={},  # stream -> camera optical frame (CameraInfo header)
+            infos={},  # stream -> last intrinsics fed
+            imu_frame=None,
+            edges={},  # child frame -> RigEdge from /tf_static
+            sent=set(),  # streams whose extrinsics were fed
+            announced=False,
+        )
+        return True
+
+    def _live_feed(self, record):
+        live = self._live
+        self.live_log.append(record)
+        if not live["announced"] and self.live_log.ready:
+            live["announced"] = True
+            self.live_ready.emit(self.live_log)
+
+    def _live_image(self, camera_index, stamp, pixels):
+        live = self._live
+        stream = live["streams"].get(camera_index)
+        if stream is None:
+            return
+        if pixels.ndim == 3 and pixels.shape[2] == 4:
+            pixels = np.ascontiguousarray(pixels[:, :, :3])
+        cam = self.camera_settings[camera_index]
+        flags = live["d455"].FLAG_EXPOSURE_CENTER if cam["timestamp_reference"] == "center" else 0
+        self._live_feed(
+            live["d455"].Image(stream, float(stamp), flags, pixels, float(cam["exposure_s"]))
+        )
+
+    def _live_imu(self, message, sample):
+        live = self._live
+        live["imu_frame"] = live["imu_frame"] or str(message.header.frame_id).lstrip("/")
+        self._live_feed(live["d455"].Imu(sample[0], tuple(sample[1:4]), tuple(sample[4:7])))
+        self._live_extrinsics()
+
+    def _live_info(self, message, camera_index, k, d):
+        live = self._live
+        stream = live["streams"].get(camera_index)
+        if stream is None:
+            return
+        live["frames"][stream] = str(message.header.frame_id).lstrip("/")
+        coefficients = tuple(float(v) for v in (list(d) + [0.0] * 5)[:5])
+        intrinsics = (
+            int(message.width),
+            int(message.height),
+            (float(k[0]), float(k[4]), float(k[2]), float(k[5])),
+            coefficients,
+        )
+        if live["infos"].get(stream) != intrinsics:  # CameraInfo repeats every frame
+            live["infos"][stream] = intrinsics
+            width, height, kk, dd = intrinsics
+            self._live_feed(
+                live["d455"].Info(stream, width, height, kk, dd, rectified=not any(dd))
+            )
+        self._live_extrinsics()
+
+    def _live_tf(self, message):
+        live = self._live
+        for tf in message.transforms:
+            tr, q = tf.transform.translation, tf.transform.rotation
+            child = str(tf.child_frame_id).lstrip("/")
+            live["edges"][child] = RigEdge(
+                str(tf.header.frame_id).lstrip("/"),
+                child,
+                quat_xyzw_matrix([q.x, q.y, q.z, q.w]),
+                np.array([tr.x, tr.y, tr.z], dtype=float),
+            )
+        self._live_extrinsics()
+
+    def _live_extrinsics(self):
+        """Feed each camera's IMU -> camera extrinsics once /tf_static connects them."""
+        live = self._live
+        pending = [s for s in live["frames"] if s not in live["sent"]]
+        if not pending or not live["imu_frame"] or not live["edges"]:
+            return
+        rig = RigConfig(source="/tf_static", edges=list(live["edges"].values()))
+        for stream in pending:
+            found = rig.transform(live["imu_frame"], live["frames"][stream])
+            if found is None:
+                continue
+            R_cam_in_imu, p_cam_in_imu = found
+            # LiveLog takes p_camera = R p_imu + t
+            R = R_cam_in_imu.T
+            live["sent"].add(stream)
+            self._live_feed(live["d455"].Extrinsics(stream, R, -R @ p_cam_in_imu))
 
     # -- D455 (direct) --------------------------------------------------------
     def _d455_direct(self):
