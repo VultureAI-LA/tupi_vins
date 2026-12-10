@@ -484,6 +484,18 @@ class RosSource(QThread):
             imu=True,
             label="D455 live (ROS 2)",
         )
+        # What the direct bridge reports in its HELLO, here from the connection profile
+        # (d455.launch.py: manual exposure, exposure-centered stamps from the bridge).
+        first = self.camera_settings[next(iter(streams))]
+        device = {"name": "RealSense D455", "transport": "ROS 2"}
+        if first["exposure_s"] > 0:
+            device["exposure_ms"] = round(first["exposure_s"] * 1e3, 3)
+        device["stamps"] = (
+            "exposure center (connection profile)"
+            if first["timestamp_reference"] == "center"
+            else "frame start (connection profile)"
+        )
+        self.live_log.append(d455.Hello(device))
         self._live = dict(
             d455=d455,
             streams=streams,  # camera index -> D455 stream id
