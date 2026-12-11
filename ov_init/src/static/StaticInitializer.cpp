@@ -203,10 +203,12 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   // (legacy coupled behavior). See InertialInitializerOptions.h.
   double static_grav_max_angle =
       (params.init_static_gravity_max_angle >= 0.0) ? params.init_static_gravity_max_angle : params.init_gravity_max_angle;
-  Eigen::Vector3d a_corrected = a_avg_2to1;
+  // Gravity is the mean specific force less the known bias prior (zero unless configured).
+  const Eigen::Vector3d a_unbiased = a_avg_2to1 - params.init_static_bias_a;
+  Eigen::Vector3d a_corrected = a_unbiased;
   Eigen::Vector3d expected_gravity_dir(0, 0, -1);
   if (!identity_accel) {
-    a_corrected = A * a_avg_2to1;
+    a_corrected = A * a_unbiased;
     expected_gravity_dir = (A * expected_gravity_dir).eval();
   }
   if (!finite_matrix(a_corrected) || !finite_scalar(a_corrected.norm()) || !(a_corrected.norm() > 1e-12) ||
@@ -256,6 +258,8 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   covariance.block(0, 0, 3, 3) = std::pow(0.02, 2) * Eigen::Matrix3d::Identity(); // q
   covariance.block(3, 3, 3, 3) = std::pow(0.05, 2) * Eigen::Matrix3d::Identity(); // p
   covariance.block(6, 6, 3, 3) = std::pow(0.01, 2) * Eigen::Matrix3d::Identity(); // v (static)
+  if (params.init_static_sigma_ba > 0.0 && std::isfinite(params.init_static_sigma_ba))
+    covariance.block(12, 12, 3, 3) = std::pow(params.init_static_sigma_ba, 2) * Eigen::Matrix3d::Identity(); // ba
 
   // A VIO system has 4dof unobservable directions which can be arbitrarily picked.
   // This means that on startup, we can fix the yaw and position to be 100 percent known.
