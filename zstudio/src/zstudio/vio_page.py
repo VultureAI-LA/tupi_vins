@@ -61,6 +61,9 @@ from .widgets import (
     set_pill_color,
 )
 
+# Bags recorded from the live D455 on this page.
+BAG_FOLDER = Path.home() / "ov_zcalib_sessions" / "bags"
+
 # A hand-held / drone log moving faster than this is a diverged estimate, not motion.
 DIVERGED_SPEED = 30.0
 # Live sources (D455 direct) are handheld or on ground robots: a faster estimate,
@@ -250,6 +253,16 @@ class VioPage(QWidget):
         self.stop_button = button("Stop", self.stop, "stop")
         self.stop_button.setEnabled(False)
         self.save_button = button("Save trajectory…", self.save_trajectory, "download")
+        # Live D455: record the camera + IMU into a ROS 2 bag, with or without a VIO run.
+        self.recorder = None
+        self.record_button = button("Record bag", self.toggle_recording, "record")
+        self.record_button.setToolTip(
+            "Record the live D455 images, IMU, camera_info and /tf_static into a ROS 2 bag "
+            f"under {BAG_FOLDER}"
+        )
+        self.record_button.hide()
+        self.record_timer = QTimer(self)
+        self.record_timer.timeout.connect(self._record_tick)
         self.folder_button = button("Run folder", self.open_folder, "folder")
         titles = QVBoxLayout()
         titles.setSpacing(3)
@@ -263,7 +276,9 @@ class VioPage(QWidget):
         more.setMenu(menu)
         self.save_button.hide()
         self.folder_button.hide()
-        head.box.addLayout(row(titles, None, more, self.stop_button, self.run_button))
+        head.box.addLayout(
+            row(titles, None, more, self.record_button, self.stop_button, self.run_button)
+        )
         layout.addWidget(head)
         self.transport = TransportBar()
         self.playback_rate = (
@@ -579,7 +594,10 @@ class VioPage(QWidget):
     def set_log(self, log):
         if self.run is not None and log is not self.log:
             self.stop()
+        if self.recorder is not None and log is not self.recorder.log:
+            self.stop_recording()
         self.log = log
+        self.record_button.setVisible(self.is_live)
         self._populating = True  # one readiness refresh at the end, not one per widget
         self._update_live_button()
         self.results = VioResults()
@@ -1586,7 +1604,67 @@ class VioPage(QWidget):
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    # -- bag recording (live D455) -------------------------------------------------------
+    def toggle_recording(self):
+        if self.recorder is None:
+            self.start_recording()
+        else:
+            self.stop_recording()
+
+    def start_recording(self):
+        if self.recorder is not None or not self.is_live:
+            return
+        from .d455_direct import BagRecorder
+
+        path = BAG_FOLDER / ("d455_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+        try:
+            self.recorder = BagRecorder(path, self.log)
+        except Exception as error:
+            self.recorder = None
+            self.notify.emit(f"Recording failed: {error}", True)
+            return
+        self.record_button.setText("Stop recording · 0 s")
+        self.record_timer.start(1000)
+        cams = ", ".join(cam.name for cam in self.log.cameras)
+        self.notify.emit(f"Recording {cams} + IMU to {path}", False)
+
+    def _record_tick(self):
+        recorder = self.recorder
+        if recorder is None:
+            self.record_timer.stop()
+            return
+        if not recorder.running:  # the writer stopped on an error
+            self.stop_recording()
+            return
+        seconds = 0.0 if recorder.first is None else (recorder.last - recorder.first) * 1e-9
+        self.record_button.setText(f"Stop recording · {seconds:.0f} s")
+
+    def stop_recording(self):
+        recorder, self.recorder = self.recorder, None
+        self.record_timer.stop()
+        self.record_button.setText("Record bag")
+        if recorder is None:
+            return None
+        try:
+            summary = recorder.close()
+        except Exception as error:
+            self.notify.emit(f"Recording to {recorder.path} failed: {error}", True)
+            return None
+        if summary.get("failed"):
+            self.notify.emit(
+                f"Recording to {summary['path']} failed: {summary['failed']}. What was written is kept.",
+                True,
+            )
+        else:
+            imu = summary.get("imu_rate_hz", 0.0)
+            self.notify.emit(
+                f"Recorded {summary['duration_s']:.1f} s (IMU {imu:.0f} Hz) to {summary['path']}",
+                False,
+            )
+        return summary
+
     def shutdown(self):
+        self.stop_recording()
         if self.run is not None:
             self.run.stop()
             self.run = None
