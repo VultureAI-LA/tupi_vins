@@ -70,6 +70,12 @@ DIVERGED_SPEED = 30.0
 # or a position uncertainty this large, has lost the scene. The live run restarts.
 LIVE_DIVERGED_SPEED = 10.0  # m/s
 LIVE_DIVERGED_SIGMA = 10.0  # m
+# A hand-held estimate that diverges slowly (an unestimated accelerometer bias integrating into
+# velocity) never reached 10 m/s: one live run walked away at 3-8 m/s for a minute, to 229 m.
+# Faster than walking for this long, or an accelerometer bias this large, is divergence too.
+LIVE_SUSTAINED_SPEED = 3.0  # m/s
+LIVE_SUSTAINED_S = 2.0  # s
+LIVE_DIVERGED_BA = 0.6  # m/s^2
 
 SPEEDS = (
     ("As fast as possible", 0.0),
@@ -1110,6 +1116,7 @@ class VioPage(QWidget):
         if cameras and self.cam_box.findText(cameras[0].name) >= 0:
             self.cam_box.setCurrentText(cameras[0].name)
         self.diverged = False
+        self._fast_since = None
         self.live = True
         self.live_check.setChecked(True)
         self.status.setText("INITIALIZING")
@@ -1129,6 +1136,27 @@ class VioPage(QWidget):
         if self.run is not None:
             self.run.stop()
             self._poll()
+
+    def _live_divergence(self, speed, now):
+        """Why the live estimate has diverged ("" while it has not)."""
+        sigma_pos = getattr(self, "_last_sigma_pos", None)
+        sigma = float(np.max(sigma_pos)) if sigma_pos is not None else 0.0
+        if speed > LIVE_DIVERGED_SPEED:
+            return f"speed {speed:.1f} m/s"
+        if sigma > LIVE_DIVERGED_SIGMA:
+            return f"position sigma {sigma:.1f} m"
+        ba = float(np.linalg.norm(self.results.ba[-1])) if self.results.ba else 0.0
+        if ba > LIVE_DIVERGED_BA:
+            return f"accelerometer bias {ba:.2f} m/s^2"
+        if speed > LIVE_SUSTAINED_SPEED:
+            since = getattr(self, "_fast_since", None)
+            if since is None or now < since:
+                self._fast_since = since = now
+            if now - since >= LIVE_SUSTAINED_S:
+                return f"speed above {LIVE_SUSTAINED_SPEED:g} m/s for {now - since:.1f} s"
+        else:
+            self._fast_since = None
+        return ""
 
     def _restart_live(self, run, why):
         """A live run diverged: restart the estimator on the arriving data."""
@@ -1234,13 +1262,9 @@ class VioPage(QWidget):
                     self.seek.emit(float(t[-1]))
             speed = float(np.linalg.norm(self.results.v[-1])) if self.results.v else 0.0
             if self.is_live and self.results.initialized_at is not None and not getattr(self, "diverged", False):
-                sigma_pos = getattr(self, "_last_sigma_pos", None)
-                sigma = float(np.max(sigma_pos)) if sigma_pos is not None else 0.0
-                if speed > LIVE_DIVERGED_SPEED or sigma > LIVE_DIVERGED_SIGMA:
+                why = self._live_divergence(speed, float(t[-1]))
+                if why:
                     self.diverged = True
-                    why = (
-                        f"speed {speed:.1f} m/s" if speed > LIVE_DIVERGED_SPEED else f"position sigma {sigma:.1f} m"
-                    )
                     QTimer.singleShot(0, lambda run=run, why=why: self._restart_live(run, why))
             if speed > DIVERGED_SPEED and not getattr(self, "diverged", False):
                 self.diverged = True
