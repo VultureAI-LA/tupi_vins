@@ -35,15 +35,19 @@ def description(combined=False):
         def value(name):
             return LaunchConfiguration(name).perform(context)
 
+        # rgb_imu: color + IMU only; depth, both IR imagers and the IR projector stay off.
+        rgb_only = value("streams") == "rgb_imu"
         profile = (
-            Path(get_package_share_directory("zstudio")) / "config" / "d455.json"
+            Path(get_package_share_directory("zstudio"))
+            / "config"
+            / ("d455_rgb.json" if rgb_only else "d455.json")
         )
         parameters = {
             "initial_reset": value("initial_reset") == "true",
             "device_type": "d455",
-            "enable_depth": True,
-            "enable_infra1": True,
-            "enable_infra2": True,
+            "enable_depth": not rgb_only,
+            "enable_infra1": not rgb_only,
+            "enable_infra2": not rgb_only,
             "enable_color": True,
             "enable_gyro": True,
             "enable_accel": True,
@@ -66,6 +70,8 @@ def description(combined=False):
             "rgb_camera.auto_exposure_priority": False,
             "depth_module.inter_cam_sync_mode": int(value("hw_sync_mode")),
         }
+        if rgb_only:
+            parameters["depth_module.emitter_enabled"] = 0  # IR projector off
         if combined:
             parameters["preserve_frame_timestamps"] = True
         return [
@@ -98,6 +104,12 @@ def description(combined=False):
     return LaunchDescription(
         [
             DeclareLaunchArgument("gui", default_value="true"),
+            DeclareLaunchArgument(
+                "streams",
+                default_value="rgb_imu",
+                choices=["all", "rgb_imu"],
+                description="all: RGB, IR pair, depth and IMU; rgb_imu: RGB and IMU only, IR projector off",
+            ),
             DeclareLaunchArgument(
                 "gyro_fps",
                 default_value="400",
