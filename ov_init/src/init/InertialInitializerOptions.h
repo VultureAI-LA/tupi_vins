@@ -74,6 +74,18 @@ struct InertialInitializerOptions {
   /// into the bias, while hand tremor and vibration average out of the mean and are not counted.
   double init_static_max_gyro_std = -1.0;
 
+  /// Known accelerometer bias (m/s^2, raw IMU axes) for the static initializer. A still window only
+  /// observes the bias along gravity; the other two components were taken as zero, so a sensor with
+  /// a fixed horizontal bias (a D455 reads ~0.16 m/s^2 on Y) started the filter with that error as
+  /// false acceleration. The static initializer removes this prior before aligning gravity and
+  /// starts the filter from it. Default zero: the legacy behaviour.
+  Eigen::Vector3d init_static_bias_a = Eigen::Vector3d::Zero();
+
+  /// Initial accelerometer bias sigma (m/s^2) of the static initializer. The legacy 0.02 is far tighter
+  /// than an unknown MEMS bias: the filter then trusts a wrong bias and integrates the difference into
+  /// velocity. Default 0.02 keeps the legacy covariance.
+  double init_static_sigma_ba = 0.02;
+
   /// Max disparity we will consider the unit to be stationary
   double init_max_disparity = 1.0;
 
@@ -213,6 +225,11 @@ struct InertialInitializerOptions {
       parser->parse_config("init_window_time", init_window_time);
       parser->parse_config("init_imu_thresh", init_imu_thresh);
       parser->parse_config("init_static_max_gyro_std", init_static_max_gyro_std, false);
+      std::vector<double> static_bias_a = {0, 0, 0};
+      parser->parse_config("init_static_bias_a", static_bias_a, false); // optional; zero if absent
+      if (static_bias_a.size() == 3)
+        init_static_bias_a << static_bias_a.at(0), static_bias_a.at(1), static_bias_a.at(2);
+      parser->parse_config("init_static_sigma_ba", init_static_sigma_ba, false); // optional; 0.02 if absent
       parser->parse_config("init_max_disparity", init_max_disparity);
       parser->parse_config("init_max_features", init_max_features);
       parser->parse_config("init_dyn_use", init_dyn_use);
@@ -256,6 +273,8 @@ struct InertialInitializerOptions {
     PRINT_DEBUG("  - init_window_time: %.2f\n", init_window_time);
     PRINT_DEBUG("  - init_imu_thresh: %.2f\n", init_imu_thresh);
     PRINT_DEBUG("  - init_static_max_gyro_std: %.3f\n", init_static_max_gyro_std);
+    PRINT_DEBUG("  - init_static_bias_a: %.4f, %.4f, %.4f\n", init_static_bias_a(0), init_static_bias_a(1), init_static_bias_a(2));
+    PRINT_DEBUG("  - init_static_sigma_ba: %.4f\n", init_static_sigma_ba);
     PRINT_DEBUG("  - init_max_disparity: %.2f\n", init_max_disparity);
     PRINT_DEBUG("  - init_max_features: %d\n", init_max_features);
     if (init_max_features < 15) {

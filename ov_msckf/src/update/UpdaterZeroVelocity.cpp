@@ -21,6 +21,7 @@
  */
 
 #include "UpdaterZeroVelocity.h"
+#include <cmath>
 
 #include <cstdint>
 #include <cstring>
@@ -455,6 +456,17 @@ bool UpdaterZeroVelocity::try_update_at_imu(std::shared_ptr<State> state, double
   }
   PRINT_INFO(CYAN "[ZUPT]: accepted |v_IinG| = %.3f (chi2 %.3f < %.3f)\n" RESET, state->_imu->vel().norm(), chi2,
              _options.chi2_multipler * chi2_check);
+
+  // At confirmed rest the velocity is zero: measure it. The constraint above only reaches the
+  // velocity through correlations, so an estimate that drifted would otherwise survive the rest.
+  if (_velocity_sigma > 0.0 && std::isfinite(_velocity_sigma) && (disparity_passed || still_passed)) {
+    const std::vector<std::shared_ptr<Type>> v_order = {state->_imu->v()};
+    const Eigen::MatrixXd Hv = Eigen::MatrixXd::Identity(3, 3);
+    const Eigen::VectorXd rv = -state->_imu->vel();
+    const Eigen::MatrixXd Rv = std::pow(_velocity_sigma, 2) * Eigen::MatrixXd::Identity(3, 3);
+    if (!StateHelper::EKFUpdate(state, v_order, Hv, rv, Rv))
+      PRINT_WARNING(YELLOW "[ZUPT]: zero-velocity measurement rejected\n" RESET);
+  }
 
   // Do our update, only do this update if we have previously detected
   // If we have succeeded, then we should remove the current timestamp feature tracks

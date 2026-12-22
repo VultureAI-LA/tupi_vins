@@ -176,6 +176,12 @@ KNOWN = {
         minimum=0,
         unit="px",
     ),
+    "zupt_velocity_sigma": Meta(
+        "Zero-velocity measurement sigma at confirmed rest; 0 disables it",
+        "float",
+        minimum=0,
+        unit="m/s",
+    ),
     "zupt_only_at_beginning": Meta(
         "Only apply ZUPT before the platform first moves", "bool"
     ),

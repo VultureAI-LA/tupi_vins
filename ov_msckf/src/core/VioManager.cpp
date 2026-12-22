@@ -332,6 +332,7 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
                                                         propagator, params.gravity_mag, params.zupt_max_velocity,
                                                         params.zupt_noise_multiplier, params.zupt_max_disparity, params.zupt_prop_window);
     updaterZUPT->set_still_override(params.zupt_still_window, params.zupt_still_max_gyro_std, params.zupt_still_max_accel_std);
+    updaterZUPT->set_velocity_sigma(params.zupt_velocity_sigma);
   }
 }
 
@@ -958,6 +959,7 @@ void VioManager::ensure_simulation_tracker() {
                                                           propagator, params.gravity_mag, params.zupt_max_velocity,
                                                           params.zupt_noise_multiplier, params.zupt_max_disparity, params.zupt_prop_window);
       updaterZUPT->set_still_override(params.zupt_still_window, params.zupt_still_max_gyro_std, params.zupt_still_max_accel_std);
+      updaterZUPT->set_velocity_sigma(params.zupt_velocity_sigma);
     }
     PRINT_WARNING(RED "[SIM]: casting our tracker to a TrackSIM object!\n" RESET);
   }

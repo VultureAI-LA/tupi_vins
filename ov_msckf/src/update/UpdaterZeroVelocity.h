@@ -179,6 +179,9 @@ public:
     still_history.clear();
   }
 
+  /// Zero-velocity measurement sigma [m/s] for a ZUPT accepted at confirmed rest (<= 0: none).
+  void set_velocity_sigma(double sigma) { _velocity_sigma = sigma; }
+
   /// Whether the IMU has been still (see set_still_override) over the window ending at `until`.
   bool sustained_still(double until) const;
 
@@ -235,6 +238,9 @@ protected:
   /// Sustained-stillness override (set_still_override); recent samples kept for it regardless of
   /// the propagation window
   double _still_window = 0.0, _still_max_gyro_std = 0.02, _still_max_accel_std = 0.1;
+
+  /// Zero-velocity measurement sigma (set_velocity_sigma); <= 0 disables it
+  double _velocity_sigma = 0.0;
   std::deque<ov_core::ImuData> still_history;
   void remember_still(const ov_core::ImuData &message) {
     if (_still_window <= 0.0)

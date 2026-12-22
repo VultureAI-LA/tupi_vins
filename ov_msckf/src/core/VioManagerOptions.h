@@ -118,6 +118,13 @@ struct VioManagerOptions {
   double zupt_still_max_gyro_std = 0.02;  ///< [rad/s]
   double zupt_still_max_accel_std = 0.1;  ///< [m/s^2]
 
+  /// Zero-velocity measurement sigma [m/s] applied when a ZUPT is accepted because the camera is
+  /// confirmed at rest (disparity or sustained IMU stillness). The ZUPT itself only constrains the
+  /// orientation and biases, and those two tests accept it whatever the velocity estimate: a
+  /// hand-held run that drifted to 2.35 m/s kept that velocity through a 10 s rest and resumed with
+  /// it. <= 0 (the default) disables the measurement.
+  double zupt_velocity_sigma = 0.0;
+
   /// If we should only use the zupt at the very beginning static initialization phase
   bool zupt_only_at_beginning = false;
 
@@ -155,6 +162,7 @@ struct VioManagerOptions {
       parser->parse_config("zupt_still_window", zupt_still_window, false);
       parser->parse_config("zupt_still_max_gyro_std", zupt_still_max_gyro_std, false);
       parser->parse_config("zupt_still_max_accel_std", zupt_still_max_accel_std, false);
+      parser->parse_config("zupt_velocity_sigma", zupt_velocity_sigma, false);
       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
       parser->parse_config("prop_window", prop_window);
       parser->parse_config("zupt_prop_window", zupt_prop_window);
@@ -171,6 +179,7 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - zupt_max_disparity: %.4f\n", zupt_max_disparity);
     PRINT_DEBUG("  - zupt_still: %.2f s, gyro std %.3f rad/s, accel std %.3f m/s^2\n", zupt_still_window, zupt_still_max_gyro_std,
                 zupt_still_max_accel_std);
+    PRINT_DEBUG("  - zupt_velocity_sigma: %.3f m/s\n", zupt_velocity_sigma);
     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
     PRINT_DEBUG("  - prop_window: %.2f\n", prop_window);
     PRINT_DEBUG("  - zupt_prop_window: %.2f\n", zupt_prop_window);

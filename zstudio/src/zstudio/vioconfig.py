@@ -384,7 +384,10 @@ def generate(
             else 5.0
         )
         if rest is not None and tilt > static_gate - 1.0 and static_gate >= 0:
-            wanted = float(min(179.0, math.ceil(tilt + 5.0)))
+            # A still start measures gravity directly, so it initializes at any attitude: a D455
+            # set down lens-up reads 179.7 deg from raw -Z, and a 179 deg cap refused it (the user
+            # then turned on dynamic initialization, which diverged from hand-held motion).
+            wanted = float(min(180.0, math.ceil(tilt + 5.0)))
             if "init_static_gravity_max_angle" in est:
                 est.set("init_static_gravity_max_angle", wanted)
             else:

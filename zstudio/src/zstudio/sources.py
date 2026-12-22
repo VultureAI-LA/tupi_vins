@@ -19,6 +19,9 @@ from .model import Camera, Frame, POINT_DTYPE
 D455_DIRECT = "D455 (direct)"
 
 
+IMU_QUEUE_DEPTH = 2000  # ROS 2 IMU samples queued for zstudio (5 s at 400 Hz)
+
+
 @dataclass
 class SourceSettings:
     transport: str = "ROS 2"
@@ -433,10 +436,17 @@ class RosSource(QThread):
                         ),
                     ]
                 )
+            # The IMU keeps the publisher's best-effort reliability (a reliable reader would not
+            # match realsense-ros) but a deep queue: sensor_data's 5 samples are 12.5 ms at 400 Hz,
+            # and one slow image callback on this single-threaded executor dropped 10-20 % of
+            # the D455 IMU (gaps up to 2 s), which the VIO then integrated across.
+            imu_qos = QoSProfile(depth=IMU_QUEUE_DEPTH, reliability=ReliabilityPolicy.BEST_EFFORT)
             for typ, topic, callback in callbacks:
                 qos = (
                     QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
                     if typ is Image and self.settings.reliable_images
+                    else imu_qos
+                    if typ is Imu
                     else qos_profile_sensor_data
                 )
                 node.create_subscription(typ, topic, self._protect(callback), qos)
